@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Local Topology Optimizer</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #1e1f22; color: #ddd; display: flex; height: 100vh; }
+  #side { width: 260px; padding: 14px; background: #26272b; overflow-y: auto; box-sizing: border-box; }
+  #main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 10px; }
+  h1 { font-size: 16px; margin: 0 0 10px; }
+  h2 { font-size: 12px; text-transform: uppercase; color: #999; margin: 16px 0 6px; }
+  label { display: block; font-size: 13px; margin: 6px 0; }
+  input[type=number], select { width: 100%; box-sizing: border-box; background: #1e1f22; color: #ddd; border: 1px solid #444; padding: 4px; }
+  input[type=range] { width: 100%; }
+  button { background: #3a3c42; color: #eee; border: 1px solid #555; padding: 6px 8px; margin: 2px 0; cursor: pointer; border-radius: 4px; font-size: 13px; }
+  button:hover { background: #4a4d55; }
+  button.active { background: #2d6cdf; border-color: #2d6cdf; }
+  .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .row { display: flex; gap: 4px; } .row button { flex: 1; }
+  canvas { background: #fff; image-rendering: pixelated; cursor: crosshair; max-width: 100%; }
+  @media (max-width: 700px) { body { flex-direction: column-reverse; height: auto; } #side { width: 100%; } }
+  #stats { font-family: monospace; font-size: 13px; margin-top: 8px; color: #aaa; }
+  .hint { font-size: 11px; color: #888; }
+</style>
+</head>
+<body>
+<div id="side">
+  <h1>Topology Optimizer</h1>
+  <div class="hint">Runs fully in your browser. 2D SIMP method, density filter, OC update.</div>
+
+  <h2>Preset</h2>
+  <select id="preset">
+    <option value="mbb">MBB beam (half)</option>
+    <option value="cant" selected>Cantilever</option>
+    <option value="bridge">Bridge</option>
+    <option value="lbracket">L-bracket</option>
+    <option value="blank">Blank</option>
+  </select>
+
+  <h2>Grid</h2>
+  <div class="row">
+    <label>Width<input type="number" id="nelx" value="120" min="10" max="400"></label>
+    <label>Height<input type="number" id="nely" value="60" min="10" max="300"></label>
+  </div>
+  <button id="apply" style="width:100%">Apply grid / preset</button>
+
+  <h2>Parameters</h2>
+  <label>Volume fraction: <span id="vfv">0.40</span><input type="range" id="volfrac" min="0.05" max="0.9" step="0.01" value="0.4"></label>
+  <label>Filter radius: <span id="rmv">1.5</span><input type="range" id="rmin" min="1.1" max="6" step="0.1" value="1.5"></label>
+  <label>Penalty: <span id="pv">3.0</span><input type="range" id="penal" min="1" max="5" step="0.1" value="3"></label>
+
+  <h2>Edit tools</h2>
+  <div class="tools">
+    <button data-tool="fix" class="active">Fixed</button>
+    <button data-tool="rollx">Roller (fix X)</button>
+    <button data-tool="rolly">Roller (fix Y)</button>
+    <button data-tool="load">Load</button>
+    <button data-tool="void">Keep empty</button>
+    <button data-tool="solid">Keep solid</button>
+    <button data-tool="erase">Erase</button>
+    <button id="clearAll">Clear all</button>
+  </div>
+  <label>Load direction
+    <select id="loaddir">
+      <option value="0,1">Down</option><option value="0,-1">Up</option>
+      <option value="-1,0">Left</option><option value="1,0">Right</option>
+    </select>
+  </label>
+  <label>Brush size: <span id="bsv">1</span><input type="range" id="brush" min="0" max="10" step="1" value="1"></label>
+
+  <h2>Run</h2>
+  <div class="row"><button id="run">▶ Run</button><button id="reset">Reset design</button></div>
+
+  <h2>Export</h2>
+  <label>STL thickness (cells)<input type="number" id="thick" value="10" min="1"></label>
+  <label>Solid threshold<input type="number" id="thresh" value="0.5" step="0.05" min="0.05" max="0.95"></label>
+  <div class="row"><button id="png">PNG</button><button id="stl">STL</button><button id="json">Save</button></div>
+  <button id="loadjson" style="width:100%">Load setup…</button>
+  <input type="file" id="file" accept=".json" style="display:none">
+</div>
+
+<div id="main">
+  <canvas id="cv"></canvas>
+  <div id="stats">Paint supports and loads, then Run.</div>
+</div>
+
+<script>
+"use strict";
+// ---------- Element stiffness (Q4, plane stress, E=1, nu=0.3) ----------
+const nu = 0.3;
+const KE = (() => {
+  const A11=[[12,3,-6,-3],[3,12,3,0],[-6,3,12,-3],[-3,0,-3,12]];
+  const A12=[[-6,-3,0,3],[-3,-6,-3,-6],[0,-3,-6,3],[3,-6,3,-6]];
+  const B11=[[-4,3,-2,9],[3,-4,-9,4],[-2,-9,-4,-3],[9,4,-3,-4]];
+  const B12=[[2,-3,4,-9],[-3,2,9,-2],[4,9,2,3],[-9,-2,3,2]];
+  const blk=(M11,M12,i,j)=> i<4 ? (j<4?M11[i][j]:M12[i][j-4]) : (j<4?M12[j][i-4]:M11[i-4][j-4]);
+  const K=new Float64Array(64);
+  for(let i=0;i<8;i++)for(let j=0;j<8;j++)
+    K[i*8+j]=(blk(A11,A12,i,j)+nu*blk(B11,B12,i,j))/(1-nu*nu)/24;
+  return K;
+})();
+const E0=1, Emin=1e-9;
+
+// ---------- State ----------
+let nelx, nely, nel, ndof;
+let x, xPhys, xnew, dc, dv, U, F, fixed, edofs, Hs, passive; // passive: 0 none, 1 void, 2 solid
+let filt; // {dx,dy,w}[]
+let supports = new Map(); // node -> {x:bool,y:bool}
+let loads = new Map();    // node -> [fx,fy]
+let running=false, iter=0, lastChange=1, lastC=0;
+
+const $=id=>document.getElementById(id);
+const cv=$("cv"), ctx=cv.getContext("2d");
+let cell=6;
+
+function nodeId(i,j){ return i*(nely+1)+j; }
+
+function allocate(){
+  nel=nelx*nely; ndof=2*(nelx+1)*(nely+1);
+  x=new Float64Array(nel); xPhys=new Float64Array(nel); xnew=new Float64Array(nel);
+  dc=new Float64Array(nel); dv=new Float64Array(nel);
+  U=new Float64Array(ndof); F=new Float64Array(ndof); fixed=new Uint8Array(ndof);
+  passive=new Uint8Array(nel);
+  edofs=new Int32Array(nel*8);
+  for(let ex=0;ex<nelx;ex++)for(let ey=0;ey<nely;ey++){
+    const e=ex*nely+ey, n1=ex*(nely+1)+ey, n2=(ex+1)*(nely+1)+ey;
+    const d=[2*n1+2,2*n1+3,2*n2+2,2*n2+3,2*n2,2*n2+1,2*n1,2*n1+1];
+    for(let k=0;k<8;k++) edofs[e*8+k]=d[k];
+  }
+  buildFilter();
+  resetDesign();
+  // canvas size
+  cell=Math.max(2,Math.floor(Math.min((window.innerWidth-(window.innerWidth>700?300:30))/nelx,(window.innerHeight-80)/nely)));
+  cv.width=nelx*cell; cv.height=nely*cell;
+}
+
+function buildFilter(){
+  const rmin=+$("rmin").value, r=Math.ceil(rmin)-1;
+  filt=[];
+  for(let dx=-r;dx<=r;dx++)for(let dy=-r;dy<=r;dy++){
+    const w=rmin-Math.hypot(dx,dy); if(w>0) filt.push({dx,dy,w});
+  }
+  Hs=new Float64Array(nel);
+  for(let ex=0;ex<nelx;ex++)for(let ey=0;ey<nely;ey++){
+    let s=0; for(const f of filt){const i=ex+f.dx,j=ey+f.dy; if(i>=0&&i<nelx&&j>=0&&j<nely) s+=f.w;}
+    Hs[ex*nely+ey]=s;
+  }
+}
+// out[e] = sum_k w * v[k] / Hs[e]  (pre=false)   or   sum_k w * v[k]/Hs[k]  (pre=true, transpose)
+function applyFilter(v,out,pre){
+  for(let ex=0;ex<nelx;ex++)for(let ey=0;ey<nely;ey++){
+    let s=0;
+    for(const f of filt){const i=ex+f.dx,j=ey+f.dy;
+      if(i>=0&&i<nelx&&j>=0&&j<nely){const k=i*nely+j; s+=f.w*(pre? v[k]/Hs[k] : v[k]);}}
+    const e=ex*nely+ey; out[e]= pre? s : s/Hs[e];
+  }
+}
+
+function resetDesign(){
+  const vf=+$("volfrac").value;
+  x.fill(vf); applyPassive(x); xPhys.set(x); U.fill(0); iter=0; lastChange=1;
+}
+function applyPassive(a){ for(let e=0;e<nel;e++){ if(passive[e]===1)a[e]=0; else if(passive[e]===2)a[e]=1; } }
+
+function buildBC(){
+  fixed.fill(0); F.fill(0);
+  for(const [n,s] of supports){ if(s.x) fixed[2*n]=1; if(s.y) fixed[2*n+1]=1; }
+  for(const [n,f] of loads){ F[2*n]+=f[0]; F[2*n+1]+=f[1]; }
+}
+
+// ---------- Matrix-free FE solve (Jacobi-PCG) ----------
+let Ee, diag, r_, z_, p_, q_;
+function matvec(v,out){
+  out.fill(0);
+  for(let e=0;e<nel;e++){
+    const E=Ee[e], o=e*8; const ue=[0,0,0,0,0,0,0,0];
+    for(let k=0;k<8;k++) ue[k]=v[edofs[o+k]];
+    for(let i=0;i<8;i++){ let s=0; const ki=i*8; for(let j=0;j<8;j++) s+=KE[ki+j]*ue[j]; out[edofs[o+i]]+=E*s; }
+  }
+  for(let d=0;d<ndof;d++) if(fixed[d]) out[d]=v[d];
+}
+function solve(){
+  if(!r_||r_.length!==ndof){ r_=new Float64Array(ndof); z_=new Float64Array(ndof); p_=new Float64Array(ndof); q_=new Float64Array(ndof); diag=new Float64Array(ndof); Ee=new Float64Array(nel); }
+  const pn=+$("penal").value;
+  for(let e=0;e<nel;e++) Ee[e]=Emin+Math.pow(xPhys[e],pn)*(E0-Emin);
+  diag.fill(0);
+  for(let e=0;e<nel;e++) for(let k=0;k<8;k++) diag[edofs[e*8+k]]+=Ee[e]*KE[k*9];
+  for(let d=0;d<ndof;d++){ if(fixed[d]){diag[d]=1;U[d]=0;} }
+  matvec(U,q_);
+  let bn=0; for(let d=0;d<ndof;d++){ const b=fixed[d]?0:F[d]; r_[d]=b-q_[d]; bn+=b*b; }
+  bn=Math.sqrt(bn)||1;
+  for(let d=0;d<ndof;d++){ z_[d]=r_[d]/diag[d]; p_[d]=z_[d]; }
+  let rz=0; for(let d=0;d<ndof;d++) rz+=r_[d]*z_[d];
+  let it=0;
+  for(;it<2000;it++){
+    matvec(p_,q_);
+    let pq=0; for(let d=0;d<ndof;d++) pq+=p_[d]*q_[d];
+    const a=rz/pq; let rn=0;
+    for(let d=0;d<ndof;d++){ U[d]+=a*p_[d]; r_[d]-=a*q_[d]; rn+=r_[d]*r_[d]; }
+    if(Math.sqrt(rn)/bn<1e-6) break;
+    let rz2=0; for(let d=0;d<ndof;d++){ z_[d]=r_[d]/diag[d]; rz2+=r_[d]*z_[d]; }
+    const b=rz2/rz; rz=rz2;
+    for(let d=0;d<ndof;d++) p_[d]=z_[d]+b*p_[d];
+  }
+  return it;
+}
+
+// ---------- One optimization iteration ----------
+function step(){
+  const pn=+$("penal").value, vf=+$("volfrac").value;
+  const cgIt=solve();
+  let c=0;
+  for(let e=0;e<nel;e++){
+    const o=e*8; let ce=0;
+    for(let i=0;i<8;i++){ let s=0; for(let j=0;j<8;j++) s+=KE[i*8+j]*U[edofs[o+j]]; ce+=U[edofs[o+i]]*s; }
+    c+=Ee[e]*ce;
+    dc[e]=-pn*Math.pow(xPhys[e],pn-1)*(E0-Emin)*ce;
+  }
+  const dcF=new Float64Array(nel), dvF=new Float64Array(nel), ones=new Float64Array(nel).fill(1);
+  applyFilter(dc,dcF,true); applyFilter(ones,dvF,true);
+  // Optimality criteria with bisection
+  let l1=0,l2=1e9; const move=0.2;
+  let active=0, fixedVol=0;
+  for(let e=0;e<nel;e++){ if(passive[e]===0) active++; else if(passive[e]===2) fixedVol++; }
+  const target=vf*nel;
+  while((l2-l1)/(l1+l2)>1e-4){
+    const lm=0.5*(l1+l2);
+    for(let e=0;e<nel;e++){
+      const B=Math.sqrt(Math.max(0,-dcF[e])/(dvF[e]*lm));
+      xnew[e]=Math.max(0,Math.max(x[e]-move,Math.min(1,Math.min(x[e]+move,x[e]*B))));
+    }
+    applyPassive(xnew);
+    applyFilter(xnew,xPhys,false); applyPassive(xPhys);
+    let s=0; for(let e=0;e<nel;e++) s+=xPhys[e];
+    if(s>target) l1=lm; else l2=lm;
+  }
+  let ch=0; for(let e=0;e<nel;e++){ ch=Math.max(ch,Math.abs(xnew[e]-x[e])); x[e]=xnew[e]; }
+  iter++; lastChange=ch; lastC=c;
+  let vol=0; for(let e=0;e<nel;e++) vol+=xPhys[e];
+  $("stats").textContent=`iter ${iter}  compliance ${c.toExponential(4)}  volume ${(vol/nel).toFixed(3)}  change ${ch.toFixed(4)}  CG ${cgIt}`;
+}
+
+function loop(){
+  if(!running) return;
+  if(loads.size===0||supports.size===0){ $("stats").textContent="Need at least one support and one load."; stop(); return; }
+  step(); draw();
+  if(lastChange<0.005 && iter>20){ $("stats").textContent+="  — converged"; stop(); return; }
+  setTimeout(loop,0);
+}
+function start(){ buildBC(); running=true; $("run").textContent="⏸ Pause"; loop(); }
+function stop(){ running=false; $("run").textContent="▶ Run"; }
+
+// ---------- Drawing ----------
+function draw(){
+  const img=ctx.createImageData(nelx,nely);
+  for(let ex=0;ex<nelx;ex++)for(let ey=0;ey<nely;ey++){
+    const e=ex*nely+ey, v=255*(1-xPhys[e]), p=(ey*nelx+ex)*4;
+    let r=v,g=v,b=v;
+    if(passive[e]===1){ r=255; g=210; b=210; }
+    else if(passive[e]===2){ r=40; g=70; b=140; }
+    img.data[p]=r; img.data[p+1]=g; img.data[p+2]=b; img.data[p+3]=255;
+  }
+  const tmp=document.createElement("canvas"); tmp.width=nelx; tmp.height=nely;
+  tmp.getContext("2d").putImageData(img,0,0);
+  ctx.imageSmoothingEnabled=false;
+  ctx.drawImage(tmp,0,0,cv.width,cv.height);
+  // supports
+  for(const [n,s] of supports){
+    const i=Math.floor(n/(nely+1)), j=n%(nely+1), px=i*cell, py=j*cell;
+    ctx.fillStyle = s.x&&s.y ? "#18a058" : s.x ? "#d08a00" : "#9b4dd6";
+    ctx.beginPath(); ctx.arc(px,py,Math.max(2.5,cell*0.45),0,7); ctx.fill();
+  }
+  // loads
+  ctx.strokeStyle="#e0242a"; ctx.fillStyle="#e0242a"; ctx.lineWidth=2;
+  for(const [n,f] of loads){
+    const i=Math.floor(n/(nely+1)), j=n%(nely+1), px=i*cell, py=j*cell;
+    const L=Math.max(18,cell*4), m=Math.hypot(f[0],f[1])||1, dx=f[0]/m, dy=f[1]/m;
+    const sx=px-dx*L, sy=py-dy*L;
+    ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(px,py); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px,py); ctx.lineTo(px-dx*7-dy*4,py-dy*7+dx*4); ctx.lineTo(px-dx*7+dy*4,py-dy*7-dx*4); ctx.fill();
+  }
+}
+
+// ---------- Editing ----------
+let tool="fix", painting=false;
+document.querySelectorAll("[data-tool]").forEach(b=>b.onclick=()=>{
+  document.querySelectorAll("[data-tool]").forEach(o=>o.classList.remove("active"));
+  b.classList.add("active"); tool=b.dataset.tool;
+});
+function paintAt(ev){
+  const rect=cv.getBoundingClientRect();
+  const fx=(ev.clientX-rect.left)/rect.width*nelx, fy=(ev.clientY-rect.top)/rect.height*nely;
+  const br=+$("brush").value;
+  if(tool==="void"||tool==="solid"||tool==="erase"){
+    const cx=Math.floor(fx), cy=Math.floor(fy);
+    for(let i=cx-br;i<=cx+br;i++)for(let j=cy-br;j<=cy+br;j++){
+      if(i<0||j<0||i>=nelx||j>=nely) continue;
+      const e=i*nely+j;
+      passive[e]= tool==="void"?1: tool==="solid"?2:0;
+      if(tool!=="erase"){ x[e]=xPhys[e]= tool==="solid"?1:0; }
+    }
+  }
+  if(tool!=="void"&&tool!=="solid"){
+    const ni=Math.round(fx), nj=Math.round(fy);
+    for(let i=ni-br;i<=ni+br;i++)for(let j=nj-br;j<=nj+br;j++){
+      if(i<0||j<0||i>nelx||j>nely) continue;
+      const n=nodeId(i,j);
+      if(tool==="fix") supports.set(n,{x:true,y:true});
+      else if(tool==="rollx") supports.set(n,{x:true,y:false});
+      else if(tool==="rolly") supports.set(n,{x:false,y:true});
+      else if(tool==="load"){ if(i===ni&&j===nj){ const d=$("loaddir").value.split(",").map(Number); loads.set(n,d);} }
+      else if(tool==="erase"){ supports.delete(n); loads.delete(n); }
+    }
+  }
+  buildBC(); draw();
+}
+cv.addEventListener("pointerdown",e=>{painting=true; cv.setPointerCapture(e.pointerId); paintAt(e);});
+cv.addEventListener("pointermove",e=>{ if(painting&&tool!=="load") paintAt(e); });
+cv.addEventListener("pointerup",()=>painting=false);
+
+// ---------- Presets ----------
+function preset(name){
+  supports.clear(); loads.clear(); passive.fill(0);
+  const X=nelx,Y=nely;
+  if(name==="mbb"){
+    for(let j=0;j<=Y;j++) supports.set(nodeId(0,j),{x:true,y:false});
+    supports.set(nodeId(X,Y),{x:false,y:true});
+    loads.set(nodeId(0,0),[0,1]);
+  } else if(name==="cant"){
+    for(let j=0;j<=Y;j++) supports.set(nodeId(0,j),{x:true,y:true});
+    loads.set(nodeId(X,Math.round(Y/2)),[0,1]);
+  } else if(name==="bridge"){
+    supports.set(nodeId(0,Y),{x:true,y:true}); supports.set(nodeId(X,Y),{x:true,y:true});
+    for(let i=0;i<=X;i+=Math.max(1,Math.round(X/12))) loads.set(nodeId(i,0),[0,1/13]);
+    for(let i=0;i<X;i++) passive[i*nely]=2; // deck
+  } else if(name==="lbracket"){
+    for(let i=0;i<=Math.round(X*0.4);i++) supports.set(nodeId(i,0),{x:true,y:true});
+    for(let i=Math.round(X*0.4);i<X;i++)for(let j=0;j<Math.round(Y*0.6);j++) passive[i*nely+j]=1;
+    loads.set(nodeId(X,Math.round(Y*0.8)),[0,1]);
+  }
+  buildBC(); resetDesign(); draw();
+}
+
+// ---------- Export / save ----------
+function download(name,data,type){
+  const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([data],{type})); a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+$("png").onclick=()=>cv.toBlob(b=>download("topology.png",b,"image/png"));
+$("stl").onclick=()=>{
+  const th=+$("thresh").value, T=+$("thick").value;
+  const solid=(i,j)=> i>=0&&j>=0&&i<nelx&&j<nely && xPhys[i*nely+j]>=th;
+  const tris=[];
+  const quad=(a,b,c,d)=>{ tris.push([a,b,c],[a,c,d]); };
+  for(let i=0;i<nelx;i++)for(let j=0;j<nely;j++){
+    if(!solid(i,j)) continue;
+    const x0=i,x1=i+1,y0=nely-j-1,y1=nely-j; // flip so up is +Y
+    quad([x0,y0,T],[x1,y0,T],[x1,y1,T],[x0,y1,T]);          // top
+    quad([x0,y0,0],[x0,y1,0],[x1,y1,0],[x1,y0,0]);          // bottom
+    if(!solid(i-1,j)) quad([x0,y0,0],[x0,y0,T],[x0,y1,T],[x0,y1,0]);
+    if(!solid(i+1,j)) quad([x1,y0,0],[x1,y1,0],[x1,y1,T],[x1,y0,T]);
+    if(!solid(i,j+1)) quad([x0,y0,0],[x1,y0,0],[x1,y0,T],[x0,y0,T]); // below in image = lower y
+    if(!solid(i,j-1)) quad([x0,y1,0],[x0,y1,T],[x1,y1,T],[x1,y1,0]);
+  }
+  const buf=new ArrayBuffer(84+tris.length*50), dvw=new DataView(buf);
+  dvw.setUint32(80,tris.length,true);
+  let o=84;
+  for(const t of tris){
+    const [a,b,c]=t, u=[b[0]-a[0],b[1]-a[1],b[2]-a[2]], v=[c[0]-a[0],c[1]-a[1],c[2]-a[2]];
+    let n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]]; const m=Math.hypot(...n)||1;
+    for(const val of [...n.map(q=>q/m),...a,...b,...c]){ dvw.setFloat32(o,val,true); o+=4; }
+    o+=2;
+  }
+  download("topology.stl",buf,"model/stl");
+};
+$("json").onclick=()=>download("topopt-setup.json",JSON.stringify({
+  nelx,nely,volfrac:+$("volfrac").value,rmin:+$("rmin").value,penal:+$("penal").value,
+  supports:[...supports],loads:[...loads],passive:[...passive]}),"application/json");
+$("loadjson").onclick=()=>$("file").click();
+$("file").onchange=async ev=>{
+  const f=ev.target.files[0]; if(!f) return;
+  const s=JSON.parse(await f.text()); stop();
+  $("nelx").value=s.nelx; $("nely").value=s.nely; $("volfrac").value=s.volfrac; $("rmin").value=s.rmin; $("penal").value=s.penal;
+  nelx=s.nelx; nely=s.nely; allocate();
+  supports=new Map(s.supports); loads=new Map(s.loads); passive.set(s.passive);
+  syncLabels(); buildBC(); resetDesign(); draw();
+};
+
+// ---------- UI wiring ----------
+function syncLabels(){
+  $("vfv").textContent=(+$("volfrac").value).toFixed(2);
+  $("rmv").textContent=(+$("rmin").value).toFixed(1);
+  $("pv").textContent=(+$("penal").value).toFixed(1);
+  $("bsv").textContent=$("brush").value;
+}
+["volfrac","penal","brush"].forEach(id=>$(id).oninput=syncLabels);
+$("rmin").oninput=()=>{ syncLabels(); buildFilter(); };
+$("run").onclick=()=> running?stop():start();
+$("reset").onclick=()=>{ stop(); resetDesign(); draw(); $("stats").textContent="Design reset."; };
+$("clearAll").onclick=()=>{ stop(); supports.clear(); loads.clear(); passive.fill(0); resetDesign(); draw(); };
+$("apply").onclick=()=>{ stop(); nelx=+$("nelx").value; nely=+$("nely").value; allocate(); preset($("preset").value); };
+$("preset").onchange=()=>{ stop(); preset($("preset").value); };
+
+nelx=+$("nelx").value; nely=+$("nely").value; allocate(); syncLabels(); preset("cant");
+</script>
+</body>
+</html>

@@ -1,0 +1,140 @@
+{
+  "format": "printopt-project",
+  "version": 1,
+  "part": {
+    "name": "bracket",
+    "file": "bracket.step",
+    "sha256": "5618eca070381ebbb70114e8ca06ce5c2fcd56ec320e0b72e6a816d8af2a8bf0"
+  },
+  "settings": {
+    "safety_factor": 2.0,
+    "up_axis": "+Z",
+    "material": "Bambu PLA Basic"
+  },
+  "supports": [
+    {
+      "kind": "bolted",
+      "features": [
+        {
+          "kind": "hole",
+          "label": "Hole Ø5.5 mm #1",
+          "point": [
+            42.0,
+            -10.0,
+            2.5
+          ],
+          "area": 86.3938,
+          "size": 5.5
+        },
+        {
+          "kind": "hole",
+          "label": "Hole Ø5.5 mm #2",
+          "point": [
+            42.0,
+            10.0,
+            2.5
+          ],
+          "area": 86.3938,
+          "size": 5.5
+        }
+      ],
+      "tool_access": true
+    },
+    {
+      "kind": "rests",
+      "features": [
+        {
+          "kind": "flat",
+          "label": "Flat face (-Z)",
+          "point": [
+            26.24812,
+            6.66667,
+            0.0
+          ],
+          "area": 2352.48341,
+          "size": null
+        }
+      ],
+      "tool_access": true
+    }
+  ],
+  "cases": [
+    {
+      "name": "Hanging weight",
+      "constant": true,
+      "shock": false,
+      "loads": [
+        {
+          "kind": "bolt",
+          "features": [
+            {
+              "kind": "hole",
+              "label": "Hole Ø6.5 mm",
+              "point": [
+                2.5,
+                0.0,
+                32.0
+              ],
+              "area": 102.10176,
+              "size": 6.5
+            }
+          ],
+          "amount": 3,
+          "unit": "kg",
+          "direction": "down",
+          "lever_cm": 10.0,
+          "reverse": false,
+          "tool_access": true
+        }
+      ]
+    },
+    {
+      "name": "Knock",
+      "constant": false,
+      "shock": true,
+      "loads": [
+        {
+          "kind": "force",
+          "features": [
+            {
+              "kind": "flat",
+              "label": "Flat face (+X) #1",
+              "point": [
+                5.0,
+                6.82813,
+                22.17877
+              ],
+              "area": 1406.81693,
+              "size": null
+            }
+          ],
+          "amount": 2,
+          "unit": "kg",
+          "direction": "into",
+          "lever_cm": 10.0,
+          "reverse": false,
+          "tool_access": true
+        }
+      ]
+    }
+  ],
+  "zones": [
+    {
+      "kind": "smooth",
+      "features": [
+        {
+          "kind": "flat",
+          "label": "Flat face (-Y)",
+          "point": [
+            23.0,
+            -20.0,
+            1.66667
+          ],
+          "area": 503.43363,
+          "size": null
+        }
+      ],
+      "thickness": 2.0
+    }
+  ]
+}

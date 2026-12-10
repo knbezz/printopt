@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Debug output in the project folder (run.cmd --screenshot out.png, --export out.3mf)
+/*.png
+/*.3mf
+/*.stl
+
+# Windows and OneDrive
+Thumbs.db
+desktop.ini
+
+# Personal Claude Code settings
+.claude/settings.local.json
