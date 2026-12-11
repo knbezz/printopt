@@ -404,7 +404,7 @@ def _solve_resting(solver: ElasticSolver, f: np.ndarray, held: np.ndarray, resti
     settles (see CONTACT_PULL). Doubling the load doesn't change where it presses, so
     "holds N times the load" still works. Returns the displacements, the solver steps, the
     share of the resting corners it presses on, and whether it settled within CONTACT_ROUNDS."""
-    nodes, normals = resting.nodes, resting.normals
+    nodes = resting.nodes
     touching = np.ones(len(nodes), dtype=bool)
     seen: set[bytes] = set()
     u, total, settled = None, 0, False

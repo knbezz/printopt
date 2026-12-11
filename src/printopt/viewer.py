@@ -447,10 +447,6 @@ class PartView(QWidget):
             renderer.AddActor(actor)
         self.plotter.render()
 
-    @property
-    def showing_spots(self) -> bool:
-        return self._spots is not None
-
     def set_layer_lines(self, up) -> None:
         """Lines around the part where its layers meet when printed with `up` pointing up,
         every few layers (see overlays.layer_spacing), with a note saying how far apart they

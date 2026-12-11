@@ -166,7 +166,6 @@ class DensityFilter:
         offsets = np.arange(-n, n + 1)
         dx, dy, dz = np.meshgrid(offsets, offsets, offsets, indexing="ij")
         kernel = np.maximum(r - np.sqrt(dx ** 2 + dy ** 2 + dz ** 2), 0.0)
-        self._n = n
         self._index = tuple(model.elements.T)
         self._shifted = tuple(model.elements.T + n)
         self._shape = tuple(fft.next_fast_len(int(s) + 2 * n, real=True) for s in model.shape)

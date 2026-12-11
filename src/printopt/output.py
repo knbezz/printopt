@@ -70,10 +70,6 @@ class FinishedShape:
     # surfaces. None when not known.
     faces: np.ndarray | None = field(default=None, repr=False)
 
-    def polydata(self) -> pv.PolyData:
-        faces = np.hstack([np.full((len(self.triangles), 1), 3), self.triangles]).ravel()
-        return pv.PolyData(self.points, faces)
-
     def manifold(self) -> manifold3d.Manifold:
         if self.solid is None:
             self.solid = solid_of(self.points, self.triangles, merge=False)

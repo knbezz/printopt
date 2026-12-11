@@ -124,27 +124,6 @@ class VoxelModel:
         local = np.clip(g - self.elements[index], 0.0, 1.0)
         return index, local
 
-    def interpolate(self, nodal_values: np.ndarray, points, min_weight: float = 0.5) -> np.ndarray:
-        """Values given at the nodes, read off at any points (blended across each voxel).
-
-        Single values may be NaN at some nodes ("no value here"). A point then blends only
-        the corners that have a value, and is NaN itself when those carry less than
-        `min_weight` of the weight. At 0.5 a patch of NaN keeps its size."""
-        index, local = self.locate(points)
-        weights = corner_weights(local)
-        values = nodal_values[self.connectivity[index]]  # (m, 8) or (m, 8, k)
-        if values.ndim == 3:
-            return np.einsum("mc,mck->mk", weights, values)
-        known = ~np.isnan(values)
-        if known.all():
-            return np.einsum("mc,mc->m", weights, values)
-        weights = np.where(known, weights, 0.0)
-        total = weights.sum(axis=1)
-        blended = np.einsum("mc,mc->m", weights, np.where(known, values, 0.0))
-        out = np.full(len(total), np.nan)
-        np.divide(blended, total, out=out, where=total >= max(min_weight, 1e-12))
-        return out
-
     def _element_lookup(self) -> np.ndarray:
         if self._lookup is None:
             lookup = np.full(self.shape, -1, dtype=np.int64)

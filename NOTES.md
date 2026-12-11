@@ -343,6 +343,3 @@ Also needed: a test for layers sliding past each other (interlayer shear), since
 7. ~~Speed~~: decided (see Speed above).
 8. ~~Validation~~: no break tests at home (decided 2026-12-09). The numbers come from published tests (6c), and the safety factor covers what they can't.
 9. ~~Tech stack~~: decided (see Tech stack above).
-
-## Earlier prototype
-`topopt.html` is a quick 2D browser prototype from the first chat (2D SIMP optimization, STL export). It's a demo only, not the real tool.

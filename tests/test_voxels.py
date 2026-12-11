@@ -4,7 +4,7 @@ from build123d import Box
 
 from printopt import samples
 from printopt.geometry import part_from_shape
-from printopt.voxels import VoxelModel, voxel_size_for, voxelize
+from printopt.voxels import VoxelModel, corner_weights, voxel_size_for, voxelize
 
 
 @pytest.fixture(scope="module")
@@ -44,23 +44,15 @@ def test_voxel_sizes_are_round_numbers():
     assert voxel_size_for(1.0, 60_000) == 0.25  # never smaller than a quarter millimetre
 
 
-def test_interpolation_reproduces_a_linear_field():
+def test_corner_weights_reproduce_a_linear_field():
     model = VoxelModel.from_mask(np.ones((4, 3, 2), dtype=bool), np.array([1.0, 2.0, 3.0]), 0.5)
     p = model.node_points()
     field = p @ np.array([1.0, 2.0, 3.0]) + 4.0
     rng = np.random.default_rng(0)
     points = model.origin + rng.uniform(0, 1, (50, 3)) * np.array([2.0, 1.5, 1.0])
-    assert np.allclose(model.interpolate(field, points), points @ np.array([1.0, 2.0, 3.0]) + 4.0)
-
-
-def test_interpolation_skips_corners_without_a_value():
-    model = VoxelModel.from_mask(np.ones((2, 1, 1), dtype=bool), np.zeros(3), 1.0)
-    x = model.node_points()[:, 0]
-    field = np.where(x == 2, np.nan, 1.0 + x)  # 1 at x = 0, 2 at x = 1, no value at x = 2
-    assert model.interpolate(field, [[0.5, 0.5, 0.5]])[0] == pytest.approx(1.5)
-    near, far = model.interpolate(field, [[1.2, 0.5, 0.5], [1.8, 0.5, 0.5]])
-    assert near == pytest.approx(2.0) and np.isnan(far)  # far is mostly in the part without values
-    assert model.interpolate(field, [[1.8, 0.5, 0.5]], min_weight=1e-6)[0] == pytest.approx(2.0)
+    index, local = model.locate(points)
+    blended = np.einsum("mc,mc->m", corner_weights(local), field[model.connectivity[index]])
+    assert np.allclose(blended, points @ np.array([1.0, 2.0, 3.0]) + 4.0)
 
 
 def test_points_outside_snap_to_the_nearest_voxel():
