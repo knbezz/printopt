@@ -9,7 +9,7 @@ from printopt import samples
 from printopt.geometry import load_step, part_from_shape
 from printopt.infill import SolidSpots
 from printopt.project import (
-    G, Load, LoadCase, Setup, Support, Zone, bolt_hold, can_add, load_direction, read_project,
+    G, Load, LoadCase, Setup, Support, Zone, bolt_hold, can_add, describe_zone, load_direction, read_project,
     save_project, saved_optimization, setup_from_project, torque_axis,
 )
 
@@ -284,6 +284,31 @@ def test_solid_spots_are_saved_with_walls_and_infill(bracket, tmp_path):
     save_project(path, bracket, setup)
     assert json.loads(path.read_text(encoding="utf-8"))["settings"]["solid_spots"] is None
     assert setup_from_project(read_project(path), bracket)[0].solid_spots is None
+
+
+def test_your_own_infill_areas_are_saved(bracket, tmp_path):
+    setup = make_setup(bracket)
+    hole = holes(bracket)["Hole Ø6.5 mm"]
+    area = Zone.area([hole])
+    assert (area.kind, area.thickness, area.walls, area.percent) == ("infill", 5.0, 4, 40)
+    area.thickness, area.walls, area.percent = 3.0, 6, 70
+    setup.zones.append(area)
+    assert describe_zone(area, bracket) == "Infill area 3 mm deep, 6 walls, 70%: Hole Ø6.5 mm"
+    assert setup.infill_areas() == []  # printed solid, they change nothing
+    setup.infill = "standard"
+    assert setup.infill_areas() == [area]
+    path = tmp_path / "bracket.printopt"
+    save_project(path, bracket, setup)
+    reopened, warnings = setup_from_project(read_project(path), bracket)
+    assert warnings == [] and reopened.zones[-1] == area
+    # Odd numbers fall back to the defaults, and a kind this version doesn't know is left out.
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["zones"][-1].update(thickness=500, walls="six", percent=0)
+    data["zones"].append({"kind": "glitter", "features": data["zones"][0]["features"]})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    reopened, warnings = setup_from_project(read_project(path), bracket)
+    assert reopened.zones[-1] == Zone.area([hole]) and len(reopened.zones) == len(setup.zones)
+    assert warnings == ["A surface of a kind this version doesn't know (“glitter”) was left out."]
 
 
 @pytest.mark.parametrize("spots", ["missing", None, "spots", {"points": "AAAA", "triangles": "AAAA"}])

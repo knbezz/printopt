@@ -19,6 +19,7 @@ ROLE_COLORS = {
     "load": (222, 84, 72),
     "smooth": (150, 105, 220),
     "keep_in": (190, 150, 70),
+    "infill": (208, 74, 160),
 }
 SYMBOL_COLOR = "#c8231b"
 ARROW_LENGTH = 0.22  # of the part's diagonal
@@ -30,14 +31,14 @@ SEAM_NUDGE = 0.01    # mm each layer line is drawn under its seam, see layer_lin
 
 def feature_colors(part: Part, setup: Setup, case_index: int, base) -> np.ndarray:
     """One RGB color per feature. When a face has several roles, supports win over loads,
-    and loads over smooth and keep-in."""
+    and loads over infill areas, smooth and keep-in."""
     colors = np.tile(np.asarray(base, dtype=np.uint8), (len(part.features), 1))
 
     def paint(ids, role):
         if ids:
             colors[list(ids)] = ROLE_COLORS[role]
 
-    for kind in ("keep_in", "smooth"):
+    for kind in ("keep_in", "smooth", "infill"):
         for zone in setup.zones:
             if zone.kind == kind:
                 paint(zone.features, kind)

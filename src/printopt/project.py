@@ -1,7 +1,8 @@
 """What the user sets up on a part, and saving it as a project file (.printopt, JSON).
 
 Supports are shared by every load case; each load case has its own loads. Smooth and
-keep-in faces apply to the whole part. Units: forces in N or kg, torque in N·m or as
+keep-in faces apply to the whole part, and so do infill areas (your own walls and infill
+within some mm of some faces). Units: forces in N or kg, torque in N·m or as
 kg on a lever, lengths in mm.
 
 While the app runs, items point at features by index. Project files describe each
@@ -32,6 +33,14 @@ CONSTANT_LOAD_FACTOR = 1.5
 # load set down gently.
 SHOCK_FACTOR = 2.0
 DEFAULT_KEEP_IN_MM = 2.0
+# An infill area (Zone "infill"): how far into the part it reaches from its faces, its walls
+# and its infill, to start with, and the range of each.
+DEFAULT_AREA_MM = 5.0
+DEFAULT_AREA_WALLS = 4
+DEFAULT_AREA_PERCENT = 40
+AREA_MM = (1.0, 50.0)
+AREA_WALLS = (1, 10)
+AREA_PERCENT = (10, 100)
 
 FILE_SUFFIX = ".printopt"
 FILE_FORMAT = "printopt-project"
@@ -48,7 +57,7 @@ UP_AXES = ["+Z", "+Y"]
 
 SUPPORT_KINDS = {"fixed": "Fixed", "bolted": "Bolted hole", "rests": "Rests against"}
 LOAD_KINDS = {"force": "Force", "bolt": "Bolt load", "torque": "Torque"}
-ZONE_KINDS = {"smooth": "Smooth", "keep_in": "Keep-in"}
+ZONE_KINDS = {"smooth": "Smooth", "keep_in": "Keep-in", "infill": "Infill area"}
 DETAIL_LEVELS = {"draft": "Draft", "fine": "Fine"}  # how fine the analysis voxels are
 GOALS = {"lightest": "Lightest that holds", "strongest": "Strongest for a weight"}
 DEFAULT_KEEP_PERCENT = 40.0  # strongest for a weight: how much of the plastic to keep
@@ -97,9 +106,18 @@ class LoadCase:
 
 @dataclass
 class Zone:
-    kind: str                  # "smooth" or "keep_in"
+    kind: str                  # "smooth", "keep_in" or "infill"
     features: list[int]
-    thickness: float = DEFAULT_KEEP_IN_MM  # keep-in: mm of material kept under the faces
+    thickness: float = DEFAULT_KEEP_IN_MM  # keep-in: mm of material kept under the faces; infill: how far in it reaches
+    # An infill area: its own walls and infill (whole percent), printed within `thickness` mm
+    # of its faces, when the part is printed with walls and infill (infill.InfillArea).
+    walls: int = DEFAULT_AREA_WALLS
+    percent: int = DEFAULT_AREA_PERCENT
+
+    @staticmethod
+    def area(features: list[int]) -> Zone:
+        """A new infill area on these faces."""
+        return Zone("infill", list(features), DEFAULT_AREA_MM)
 
 
 @dataclass
@@ -135,6 +153,10 @@ class Setup:
     def spots(self) -> SolidSpots | None:
         """The solid spots it prints with: none when it prints solid anyway."""
         return None if infill_option(self.infill).solid else self.solid_spots
+
+    def infill_areas(self) -> list[Zone]:
+        """Your own infill areas it prints with: none when it prints solid anyway."""
+        return [] if infill_option(self.infill).solid else [z for z in self.zones if z.kind == "infill"]
 
     def case_safety_factor(self, case: LoadCase) -> float:
         factor = self.safety_factor
@@ -314,6 +336,8 @@ def describe_load(load: Load, part: Part) -> str:
 
 def describe_zone(zone: Zone, part: Part) -> str:
     extra = f" {format_number(zone.thickness)} mm" if zone.kind == "keep_in" else ""
+    if zone.kind == "infill":
+        extra = f" {format_number(zone.thickness)} mm deep, {zone.walls} walls, {zone.percent}%"
     return f"{ZONE_KINDS[zone.kind]}{extra}: {feature_list(zone.features, part)}"
 
 
@@ -413,7 +437,8 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             for c in setup.cases
         ],
         "zones": [
-            {"kind": z.kind, "features": refs(z.features), "thickness": z.thickness}
+            {"kind": z.kind, "features": refs(z.features), "thickness": z.thickness,
+             **({"walls": z.walls, "percent": z.percent} if z.kind == "infill" else {})}
             for z in setup.zones
         ],
     }
@@ -451,6 +476,13 @@ def saved_optimization(project: ProjectFile) -> dict | None:
     if not isinstance(record, dict) or project.part_path is None or not saved:
         return None
     return record if file_sha256(project.part_path) == saved else None
+
+
+def _within(value, limits: tuple, default):
+    """A number read from a project file, or `default` if it isn't one within `limits`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not limits[0] <= value <= limits[1]:
+        return default
+    return value
 
 
 def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[str]]:
@@ -539,11 +571,18 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
     if not setup.cases:
         setup.cases.append(LoadCase("Load case 1"))
     for z in data.get("zones", []):
+        if z.get("kind") not in ZONE_KINDS:
+            warnings.append(f"A surface of a kind this version doesn't know (“{z.get('kind')}”) was left out.")
+            continue
         ids = features(z["features"])
-        if ids:
-            setup.zones.append(Zone(z["kind"], ids, z.get("thickness", DEFAULT_KEEP_IN_MM)))
-        else:
+        if not ids:
             dropped += 1
+        elif z["kind"] == "infill":
+            setup.zones.append(Zone("infill", ids, _within(z.get("thickness"), AREA_MM, DEFAULT_AREA_MM),
+                                    int(_within(z.get("walls"), AREA_WALLS, DEFAULT_AREA_WALLS)),
+                                    int(_within(z.get("percent"), AREA_PERCENT, DEFAULT_AREA_PERCENT))))
+        else:
+            setup.zones.append(Zone(z["kind"], ids, z.get("thickness", DEFAULT_KEEP_IN_MM)))
 
     if missing:
         warnings.append("Couldn't find these in the part any more: " + ", ".join(missing) + ".")

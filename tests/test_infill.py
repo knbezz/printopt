@@ -16,8 +16,9 @@ from printopt.analysis import (
 )
 from printopt.geometry import part_from_shape
 from printopt.infill import (
-    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, MIN_LAYER_TIME, OPTIONS, SOLID, TOP_LAYERS, SolidSpots,
-    custom_key, custom_option, infill_option, known_infill, layer_crossings, plan_prints, same_option,
+    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, MIN_LAYER_TIME, OPTIONS, SOLID, SPOT_LEVELS, TOP_LAYERS, InfillArea,
+    SolidSpots, infill_stiffness,
+    custom_key, custom_option, infill_option, known_infill, layer_crossings, plan_prints, same_option, wall_thickness,
 )
 from printopt.materials import PLA_BASIC
 from printopt.optimize import optimize_signature
@@ -187,6 +188,68 @@ def test_solid_spots_print_the_infill_solid_there(box):
     assert spotted[1].grams == pytest.approx(plain[1].grams) and spotted[1].seconds == pytest.approx(plain[1].seconds)
 
 
+def test_spots_with_less_infill_are_lighter_and_softer(box):
+    model = voxelize(box.mesh.points, box.mesh.triangles, 1.0)
+    solid = spot_box((-3, -3, -2), (3, 3, 2))  # all in the infill, 144 mm³
+    half = SolidSpots(solid.points, solid.triangles, np.full(len(solid.triangles), 0.5))
+    option = OPTIONS["standard"]
+    plain, spotted, halved = (plan_prints(box, [0, 0, 1], [option], 0.1, model, spots=s)[0] for s in (None, solid, half))
+    assert halved.grams == pytest.approx(plain.grams + 144 * 0.35 * PLA_BASIC.density / 1000, rel=0.01)
+    assert halved.solid_share == pytest.approx(plain.solid_share)  # infill, only denser
+    inside = np.all(np.abs(model.element_centers()) < [3, 3, 2], axis=1)
+    assert np.allclose(halved.voxel_share[inside], 0.0) and np.allclose(spotted.voxel_stiffness[inside], 1.0)
+    assert np.allclose(halved.voxel_stiffness[inside], 0.5 ** INFILL_EXPONENT)
+    assert np.allclose(plain.voxel_stiffness[inside], 0.15 ** INFILL_EXPONENT)
+
+
+def area_box(lo, hi, walls, percent) -> InfillArea:
+    box = spot_box(lo, hi)
+    return InfillArea(box.points, box.triangles, walls, percent / 100)
+
+
+def test_your_own_area_has_its_own_infill(box):
+    model = voxelize(box.mesh.points, box.mesh.triangles, 1.0)
+    option = OPTIONS["standard"]
+    plain = plan_prints(box, [0, 0, 1], [option], 0.1, model)[0]
+    same_walls = plan_prints(box, [0, 0, 1], [option, OPTIONS[SOLID]], 0.1, model,
+                             areas=[area_box((-3, -3, -2), (3, 3, 2), 2, 40)])
+    denser = same_walls[0]
+    assert denser.solid_share == pytest.approx(plain.solid_share)  # the same walls: none inside
+    assert denser.grams == pytest.approx(plain.grams + 144 * 0.25 * PLA_BASIC.density / 1000, rel=0.01)
+    inside = np.all(np.abs(model.element_centers()) < [3, 3, 2], axis=1)
+    assert np.allclose(denser.voxel_stiffness[inside], 0.4 ** INFILL_EXPONENT)
+    assert np.allclose(denser.voxel_areas[inside], 1.0) and np.allclose(denser.voxel_areas[~inside], 0.0)
+    assert same_walls[1].grams == pytest.approx(4.0 * PLA_BASIC.density)  # printed solid, all the same
+
+
+def test_your_own_area_with_more_walls_is_walled_all_round(box):
+    model = voxelize(box.mesh.points, box.mesh.triangles, 1.0)
+    option = OPTIONS["standard"]
+    plain = plan_prints(box, [0, 0, 1], [option], 0.1, model)[0]
+    walled = plan_prints(box, [0, 0, 1], [option], 0.1, model, areas=[area_box((-3, -3, -2), (3, 3, 2), 4, 15)])[0]
+    # Bambu Studio walls the area's edge with its 4 walls (1.64 mm), and the infill around it
+    # gets the part's 2 walls (0.83 mm) along the edge too: a ring in each layer.
+    ring = 6 * 6 - (6 - 2 * wall_thickness(4)) ** 2 + (6 + 2 * wall_thickness(2)) ** 2 - 6 * 6
+    assert walled.solid_share == pytest.approx(plain.solid_share + ring * 4 / 4000, abs=0.003)
+    centers = model.element_centers()
+    middle = np.all(np.abs(centers) < [1, 1, 1.5], axis=1)
+    edge = (np.abs(centers[:, 0] - 2.5) < 0.1) & (np.abs(centers[:, 1]) < 1) & (np.abs(centers[:, 2]) < 1.5)
+    assert np.allclose(walled.voxel_share[middle], 0.0) and np.allclose(walled.voxel_share[edge], 1.0)
+    # More walls in an area that reaches the outside make the outside walls thicker there.
+    side = plan_prints(box, [0, 0, 1], [option], 0.1, model, areas=[area_box((-10, -3, -2), (-6, 3, 2), 6, 15)])[0]
+    near = (np.abs(centers[:, 0] + 8.5) < 0.1) & (np.abs(centers[:, 1]) < 1) & (np.abs(centers[:, 2]) < 1.5)
+    assert np.allclose(plain.voxel_share[near], 0.0) and np.allclose(side.voxel_share[near], 1.0)
+
+
+def test_your_own_area_wins_over_the_spots(box):
+    spots = spot_box((-3, -3, -2), (3, 3, 2))
+    option = OPTIONS["standard"]
+    spotted = plan_prints(box, [0, 0, 1], [option], 0.1, spots=spots)[0]
+    both = plan_prints(box, [0, 0, 1], [option], 0.1, spots=spots, areas=[area_box((-3, -3, -2), (3, 3, 2), 2, 40)])[0]
+    only_area = plan_prints(box, [0, 0, 1], [option], 0.1, areas=[area_box((-3, -3, -2), (3, 3, 2), 2, 40)])[0]
+    assert both.grams == pytest.approx(only_area.grams) and both.grams < spotted.grams
+
+
 def test_solid_spots_take_longer_to_print():
     # Wide, so its layers take longer than the shortest a layer may (MIN_LAYER_TIME).
     plate = part_from_shape(Box(60, 60, 6), name="plate")
@@ -195,6 +258,10 @@ def test_solid_spots_take_longer_to_print():
     plain, spotted = (plan_prints(plate, [0, 0, 1], options, 0.2, spots=s) for s in (None, spots))
     assert plain[0].seconds < spotted[0].seconds < plain[1].seconds  # solid infill takes longer, but not that long
     assert spotted[1].seconds == pytest.approx(plain[1].seconds)
+    # Spots with less infill take less longer.
+    half = SolidSpots(spots.points, spots.triangles, np.full(len(spots.triangles), 0.5))
+    halved = plan_prints(plate, [0, 0, 1], options[:1], 0.2, spots=half)[0]
+    assert plain[0].seconds < halved.seconds < spotted[0].seconds
 
 
 def test_solid_spots_are_sliced_in_the_print_direction(box):
@@ -219,8 +286,27 @@ def test_solid_spots_know_their_shape():
     both = SolidSpots(np.vstack([two[0].points, two[1].points]),
                       np.vstack([two[0].triangles, two[1].triangles + len(two[0].points)]))
     pieces = both.pieces()
-    assert [SolidSpots(*piece).volume for piece in pieces] == pytest.approx([8.0, 1.0])
-    assert all(len(points) == 8 for points, _ in pieces)
+    assert [piece.volume for piece in pieces] == pytest.approx([8.0, 1.0])
+    assert all(len(piece.points) == 8 for piece in pieces)
+    assert SolidSpots.joined(pieces) == SolidSpots.joined(pieces[::-1][::-1]) and SolidSpots.joined([]) is None
+    assert SolidSpots.joined(pieces).volume == pytest.approx(9.0)
+
+
+def test_spots_can_print_less_than_solid():
+    light, dense = spot_box((0, 0, 0), (1, 1, 1)), spot_box((5, 0, 0), (7, 2, 2))
+    graded = SolidSpots.joined([SolidSpots(light.points, light.triangles, np.full(12, 0.5)), dense])
+    assert graded.levels == [0.5, 1.0] and not graded.solid and dense.solid
+    assert graded.label == "denser where loaded" and dense.label == "solid where loaded"
+    assert graded.at(0.5).volume == pytest.approx(1.0) and graded.at(1.0).volume == pytest.approx(8.0)
+    assert graded.at(0.3) is None and graded.at(1.0).solid
+    # Lightest first in the 3MF, so the densest wins where they overlap.
+    assert [p.level for p in graded.pieces()] == [0.5, 1.0]
+    assert [p.volume for p in graded.pieces()] == pytest.approx([1.0, 8.0])
+    # Their infill is part of what they are, and of what a project file keeps.
+    assert graded != SolidSpots.joined([light, dense]) and graded.digest != SolidSpots.joined([light, dense]).digest
+    record = json.loads(json.dumps(graded.record()))
+    assert SolidSpots.from_record(record) == graded and "density" not in dense.record()
+    assert SolidSpots.from_record({**record, "density": dense.record()["points"]}) is None  # not one per triangle
 
 
 # ------------------------------------------------------------------ print time
@@ -381,17 +467,19 @@ def test_solid_spots_make_a_light_print_hold(bracket, light, coarse):
     plain = plan_prints(bracket, setup.print_up_vector(), [OPTIONS["standard"]], print_pixel(bracket))[0]
     choice, note = analysis.solid_spots(bracket, setup, first)
     assert note == "" and choice is not None
-    assert choice.option.key == "standard" and choice.label == "2 walls, 15% infill, solid where loaded"
+    # Here 50% infill in the spots is enough (30% isn't), so they aren't printed solid.
+    assert choice.option.key == "standard" and choice.label == "2 walls, 15% infill, denser where loaded"
+    assert set(choice.spots.levels) <= set(SPOT_LEVELS) and not choice.spots.solid
     spotted = replace(setup, solid_spots=choice.spots)
     assert choice.result.signature == solve_signature(spotted) and choice.result.spots
     assert worst_of(check(choice.result, bracket, spotted)).ok
-    assert plain.grams < choice.plan.grams < plain.grams * 1.5 and choice.plan.solid_share > plain.solid_share
+    assert plain.grams < choice.plan.grams < plain.grams * 1.5
     # The spots are inside the part, and the voxel where it was weakest prints solid.
     spots = solid_of(choice.spots.points, choice.spots.triangles, merge=False)
     assert (spots ^ part_solid(bracket)).volume() == pytest.approx(choice.spots.volume, rel=1e-3)
     assert choice.spots.volume < 0.3 * bracket.volume
     weakest = np.argmin(np.linalg.norm(first.model.element_centers() - worst.weakest, axis=1))
-    assert choice.plan.voxel_share[weakest] > 0.95
+    assert choice.plan.voxel_stiffness[weakest] >= infill_stiffness(min(choice.spots.levels)) - 1e-9
     # Analyses already made aren't made again.
     again, _ = analysis.solid_spots(bracket, setup, first, known={choice.result.signature: choice.result})
     assert again.spots == choice.spots and again.result is choice.result
@@ -416,12 +504,22 @@ def test_comparing_adds_solid_spots_when_they_make_the_lightest_hold(bracket, li
     setup, first = light
     comparison = compare_infill(bracket, setup, {first.signature: first})
     keys = [(c.option.key, c.spots is not None) for c in comparison.choices]
-    assert keys[0] == ("standard", False) and ("standard", True) in keys and len(keys) == len(OPTIONS) + 1
+    # Spots are looked for every option lighter than the lightest that holds.
+    plain = [c for c in comparison.choices if c.spots is None]
+    rival = next(c for c in plain if worst_of(check(c.result, bracket, replace(setup, infill=c.option.key))).ok)
+    assert set(comparison.spots_for) == {c.option.key for c in plain if c.plan.grams < rival.plan.grams} >= {"standard"}
+    spotted_keys = [key for key, spots in keys if spots]
+    assert keys[0] == ("standard", False) and "standard" in spotted_keys
+    assert len(keys) == len(OPTIONS) + len(spotted_keys) and len(set(spotted_keys)) == len(spotted_keys)
+    assert set(comparison.spot_notes) == set(comparison.spots_for) - set(spotted_keys)
+    assert comparison.note == " ".join(comparison.spot_notes.values())
     assert [c.plan.grams for c in comparison.choices] == sorted(c.plan.grams for c in comparison.choices)
-    assert comparison.note == "" and json.loads(comparison.spots_for)["lightest"] == "standard"
-    assert json.loads(comparison.spots_for)["factors"] == [setup.case_safety_factor(c) for c in setup.cases]
-    spotted = next(c for c in comparison.choices if c.spots is not None)
+    basis = json.loads(comparison.spots_for["standard"])
+    assert basis["option"] == "standard" and basis["rival"] == rival.option.key
+    assert basis["factors"] == [setup.case_safety_factor(c) for c in setup.cases]
+    spotted = next(c for c in comparison.choices if c.spots is not None and c.option.key == "standard")
     assert worst_of(check(spotted.result, bracket, replace(setup, solid_spots=spotted.spots))).ok
+    assert all(c.plan.grams < rival.plan.grams for c in comparison.choices if c.spots is not None)
     # Set up to print with them, the walls and infill to compare are those without.
     known = {c.result.signature: c.result for c in comparison.choices}
     again = compare_infill(bracket, replace(setup, solid_spots=spotted.spots), known)
@@ -430,11 +528,13 @@ def test_comparing_adds_solid_spots_when_they_make_the_lightest_hold(bracket, li
     # Comparing again reuses the spots, when they'd be looked for the same way...
     monkeypatch.setattr(analysis, "solid_spots", lambda *args, **kwargs: (None, "Looked again."))
     reused = compare_infill(bracket, setup, known, previous=comparison)
-    assert [a is c for a, c in zip(reused.choices, comparison.choices) if c.spots is not None] == [True]
-    assert reused.spots_for == comparison.spots_for
-    # ...but not for another setup, or another lightest option, rival or safety factor.
-    for other in (replace(comparison, signature="another"), replace(comparison, spots_for="another")):
-        assert compare_infill(bracket, setup, known, previous=other).note == "Looked again."
+    assert [a is c for a, c in zip(reused.choices, comparison.choices) if c.spots is not None] == [True] * len(spotted_keys)
+    assert reused.spots_for == comparison.spots_for and reused.note == comparison.note
+    # ...but not for another setup, or another option, rival or safety factor.
+    elsewhere = {key: "another" for key in comparison.spots_for}
+    for other in (replace(comparison, signature="another"), replace(comparison, spots_for=elsewhere)):
+        looked = compare_infill(bracket, setup, known, previous=other).spot_notes
+        assert looked == {key: "Looked again." for key in comparison.spots_for}
 
 
 def test_comparing_needs_a_complete_setup(bracket):

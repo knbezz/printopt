@@ -17,9 +17,17 @@ range, gyroid too (custom_option). Its key says what it is, like "custom:3:20".
 sorts the squares into walls, solid layers and infill. From that come each voxel's share of
 solid plastic (for the analysis), the weight and a rough print time.
 
-Solid spots (SolidSpots) print the infill solid in a few places only, where the part is loaded
-most: Bambu Studio modifiers set to 100% infill. They change only the infill, so the walls
-and solid layers stay as they are; inside a spot the infill squares are solid too.
+Solid spots (SolidSpots) print the infill denser in a few places only, where the part is
+loaded most: Bambu Studio modifiers set to more infill (SPOT_LEVELS, up to 100%). They change
+only the infill, so the walls and solid layers stay as they are; inside a spot the infill
+squares are as dense as the spot.
+
+Your own infill areas (InfillArea) are parts of the part with walls and infill of their own,
+within a few mm of some faces: Bambu Studio modifiers too. One with a different number of
+walls than the rest is an island of its own: Bambu Studio makes walls separately for each
+group of regions with the same wall count (Layer::make_perimeters, has_compatible_layer_regions),
+so walls run around the area's edge inside the part, and the rest gets walls along it too.
+Where an area and a spot overlap, the area wins (its modifier comes last).
 
 The print settings are Bambu Studio's for the P1S with its 0.4 mm nozzle (the "0.20mm
 Standard @BBL X1C" profile, which it uses for the P1S too) and PLA Basic.
@@ -74,6 +82,21 @@ GYROID_SLOWER = 1.3
 
 SOLID = "solid"
 
+# The infill a solid spot can print with, lightest first: analysis.solid_spots starts a spot at
+# the lightest above the option's own infill, and makes it denser before making it bigger.
+SPOT_LEVELS = (0.3, 0.5, 1.0)
+
+
+def wall_thickness(walls: int) -> float:
+    """How far in from the outline `walls` walls reach: the outer wall, then the inner ones,
+    each overlapping the one before by SQUISH. Two walls: 0.83 mm."""
+    return OUTER_WALL + (walls - 1) * (INNER_WALL - SQUISH)
+
+
+def infill_stiffness(density):
+    """How stiff and strong infill of this density (0 to 1) is, as a share of solid plastic."""
+    return np.where(np.asarray(density) >= 1.0, 1.0, np.asarray(density, dtype=float) ** INFILL_EXPONENT)
+
 
 @dataclass(frozen=True)
 class InfillOption:
@@ -93,9 +116,8 @@ class InfillOption:
 
     @property
     def wall_thickness(self) -> float:
-        """How far in from the outline the walls reach: the outer wall, then the inner ones,
-        each overlapping the one before by SQUISH. Two walls: 0.83 mm."""
-        return OUTER_WALL + (self.walls - 1) * (INNER_WALL - SQUISH)
+        """How far in from the outline the walls reach (see wall_thickness)."""
+        return wall_thickness(self.walls)
 
     @property
     def infill_scale(self) -> float:
@@ -178,20 +200,53 @@ def same_option(option: InfillOption) -> InfillOption | None:
 
 @dataclass(frozen=True, eq=False)
 class SolidSpots:
-    """Spots where the infill prints solid, around where the part is loaded most (found by
+    """Spots where the infill prints denser, around where the part is loaded most (found by
     analysis.solid_spots), so a light print holds without printing all of it heavier. In the
-    3MF they're Bambu Studio modifiers set to 100% infill.
+    3MF they're Bambu Studio modifiers set to their infill: 100% (solid), or less (SPOT_LEVELS).
 
-    One closed triangle mesh, counter-clockwise seen from outside, in the part's own position
-    (as modeled): smooth blobs inside the part. Two are the same if their shapes are."""
+    Closed triangle meshes, counter-clockwise seen from outside, in the part's own position
+    (as modeled): smooth blobs inside the part, each with its infill (`density`, given for each
+    triangle; None: all solid). Blobs of different infill can overlap: the densest wins, as
+    the 3MF lists them lightest first. Two are the same if their shapes and infill are."""
     points: np.ndarray     # (n, 3), mm
     triangles: np.ndarray  # (m, 3)
+    density: np.ndarray | None = None  # (m,) each triangle's blob's infill, 0 to 1; None: all 1
+
+    def densities(self) -> np.ndarray:
+        """(m,) each triangle's blob's infill, 0 to 1."""
+        return np.ones(len(self.triangles)) if self.density is None else np.asarray(self.density, dtype=float)
+
+    @property
+    def levels(self) -> list[float]:
+        """The infill its blobs print with, lightest first."""
+        return sorted({round(float(d), 2) for d in self.densities()})
+
+    @property
+    def solid(self) -> bool:
+        """Whether all of it prints solid (100% infill)."""
+        return all(level >= 1.0 for level in self.levels)
+
+    @property
+    def label(self) -> str:
+        """How a list of walls and infill describes them, after the option: "solid where loaded"."""
+        return "solid where loaded" if self.solid else "denser where loaded"
+
+    def at(self, level: float) -> SolidSpots | None:
+        """Only the blobs with this infill; None if there are none."""
+        mine = np.isclose(self.densities(), level, atol=0.005)
+        if not mine.any():
+            return None
+        used, local = np.unique(np.asarray(self.triangles)[mine], return_inverse=True)
+        return SolidSpots(np.asarray(self.points)[used], local.reshape(-1, 3),
+                          None if level >= 1.0 else np.full(int(mine.sum()), float(level)))
 
     @cached_property
     def digest(self) -> str:
-        """A short fingerprint of the shape, for telling setups apart (analysis.solve_signature)."""
+        """A short fingerprint of the shape and infill, for telling setups apart (analysis.solve_signature)."""
         h = hashlib.sha256(np.round(np.asarray(self.points, dtype=np.float64), 4).astype("<f8").tobytes())
         h.update(np.asarray(self.triangles).astype("<i8").tobytes())
+        if not self.solid:
+            h.update(np.round(self.densities() * 100).astype("<i2").tobytes())
         return h.hexdigest()[:16]
 
     def __eq__(self, other) -> bool:
@@ -212,8 +267,14 @@ class SolidSpots:
         corners = np.asarray(self.points, dtype=np.float64)[np.asarray(self.triangles, dtype=np.int64)]
         return float(np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum() / 6.0)
 
-    def pieces(self) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Each blob on its own, as (points, triangles), biggest first."""
+    @property
+    def level(self) -> float:
+        """The densest infill of its blobs (of a blob's, for one of pieces())."""
+        return max(self.levels, default=1.0)
+
+    def pieces(self) -> list[SolidSpots]:
+        """Each blob on its own, lightest infill first, then biggest first (the order the 3MF
+        lists them in, so the densest wins where they overlap)."""
         points = np.asarray(self.points, dtype=np.float64)
         triangles = np.asarray(self.triangles, dtype=np.int64)
         if not len(triangles):
@@ -222,29 +283,73 @@ class SolidSpots:
         edges = coo_matrix((np.ones(2 * len(triangles)), (np.repeat(triangles[:, 0], 2), triangles[:, 1:].ravel())),
                            shape=(n, n))
         _, blob = connected_components(edges, directed=False)
+        densities = self.densities()
         pieces = []
         for label in np.unique(blob[triangles[:, 0]]):
-            mine = triangles[blob[triangles[:, 0]] == label]
-            used, local = np.unique(mine, return_inverse=True)
-            pieces.append((points[used], local.reshape(-1, 3)))
-        return sorted(pieces, key=lambda piece: -SolidSpots(*piece).volume)
+            mine = blob[triangles[:, 0]] == label
+            used, local = np.unique(triangles[mine], return_inverse=True)
+            level = float(densities[mine].max())
+            pieces.append(SolidSpots(points[used], local.reshape(-1, 3),
+                                     None if level >= 1.0 else np.full(int(mine.sum()), level)))
+        return sorted(pieces, key=lambda piece: (piece.level, -piece.volume))
+
+    @classmethod
+    def joined(cls, spots) -> SolidSpots | None:
+        """Several spots as one; None if there are none."""
+        spots = [s for s in spots if s is not None and len(s.triangles)]
+        if not spots:
+            return None
+        offsets = np.cumsum([0] + [len(s.points) for s in spots[:-1]])
+        points = np.vstack([np.asarray(s.points, dtype=np.float64) for s in spots])
+        triangles = np.vstack([np.asarray(s.triangles, dtype=np.int64) + o for s, o in zip(spots, offsets)])
+        density = np.concatenate([s.densities() for s in spots])
+        return cls(points, triangles, None if (density >= 1.0).all() else density)
 
     def record(self) -> dict:
-        """What a project file keeps: the mesh, packed and compressed."""
-        return {"points": _pack(np.asarray(self.points, dtype="<f8")),
-                "triangles": _pack(np.asarray(self.triangles, dtype="<i4"))}
+        """What a project file keeps: the mesh, packed and compressed, and the infill of each
+        blob that isn't solid (in whole percent, for each triangle)."""
+        record = {"points": _pack(np.asarray(self.points, dtype="<f8")),
+                  "triangles": _pack(np.asarray(self.triangles, dtype="<i4"))}
+        if not self.solid:
+            record["density"] = _pack(np.round(self.densities() * 100).astype("u1"))
+        return record
 
     @classmethod
     def from_record(cls, record) -> SolidSpots | None:
-        """Spots saved with record(); None if they can't be read."""
+        """Spots saved with record(); None if they can't be read. Without infill for each
+        blob (saved before spots could be less than solid), they're all solid."""
         try:
             points = np.frombuffer(_unpack(record["points"]), dtype="<f8").reshape(-1, 3)
             triangles = np.frombuffer(_unpack(record["triangles"]), dtype="<i4").reshape(-1, 3).astype(np.int64)
-        except (KeyError, TypeError, ValueError, zlib.error):
+            density = None
+            if record.get("density") is not None:
+                density = np.frombuffer(_unpack(record["density"]), dtype="u1").astype(np.float64) / 100.0
+        except (KeyError, TypeError, ValueError, AttributeError, zlib.error):
             return None
         if not len(triangles) or triangles.min() < 0 or triangles.max() >= len(points) or not np.isfinite(points).all():
             return None
-        return cls(points.astype(np.float64), triangles)
+        if density is not None:
+            if len(density) != len(triangles) or density.min() <= 0.0 or density.max() > 1.0:
+                return None
+            density = None if (density >= 1.0).all() else density
+        return cls(points.astype(np.float64), triangles, density)
+
+
+@dataclass(frozen=True, eq=False)
+class InfillArea:
+    """Your own walls and infill for part of the part (project.Zone "infill"): a closed
+    triangle mesh inside the part, in its own position (output.area_shape makes it). In the
+    3MF it's a Bambu Studio modifier set to its walls and infill. With other walls than the
+    rest it's an island of its own, walled all round (see the top)."""
+    points: np.ndarray     # (n, 3), mm
+    triangles: np.ndarray  # (m, 3)
+    walls: int
+    density: float         # of its infill, 0 to 1; 1 is solid
+
+    @property
+    def volume(self) -> float:
+        """mm³"""
+        return SolidSpots(self.points, self.triangles).volume
 
 
 def _pack(values: np.ndarray) -> str:
@@ -263,20 +368,28 @@ class PrintPlan:
     seconds: float                  # rough, see _layer_seconds
     solid_share: float              # share of the part printed solid: walls and solid layers
     voxel_share: np.ndarray | None  # (ne,) each voxel's share of that, when planned on voxels
+    # (ne,) how stiff and strong each voxel is, as a share of solid plastic: its solid share,
+    # and its infill as stiff as its density makes it (infill_stiffness). With voxel_share.
+    voxel_stiffness: np.ndarray | None = None
+    voxel_areas: np.ndarray | None = None  # (ne,) each voxel's share in your own infill areas
 
 
 def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None = None,
                 density: float = PLA_BASIC.density, should_stop=None,
-                spots: SolidSpots | None = None) -> list[PrintPlan]:
+                spots: SolidSpots | None = None, areas=()) -> list[PrintPlan]:
     """How each of `options` prints with `up` pointing up: its weight, a rough print time and
-    how much of it is solid. With a voxel `model`, also each voxel's share of solid plastic.
+    how much of it is solid. With a voxel `model`, also each voxel's share of solid plastic,
+    how stiff it is and its share in your own `areas`.
 
     Each layer is sampled at its middle height on a grid of `pixel` mm squares (about a quarter
     of a voxel). The walls are the squares closer to the layer's outline than the walls reach;
     the solid layers are the squares with open space less than TOP_LAYERS above them or
-    BOTTOM_LAYERS below, the way a slicer finds them. With `spots`, the squares inside them
-    are solid too (solid infill, as Bambu Studio prints a modifier at 100%). `should_stop()`
-    returning True stops it with fem.Stopped."""
+    BOTTOM_LAYERS below, the way a slicer finds them. With `spots`, the infill squares inside
+    them print as dense as the spot (solid at 100%, as Bambu Studio prints a modifier). Your own
+    `areas` (InfillArea) have their own infill, and their own walls: with another wall count
+    than the rest, the walls go round each group of squares with the same count, so along an
+    area's edge inside the part too. The spots and areas are for walls and infill only: a solid
+    option prints solid all the same. `should_stop()` returning True stops it with fem.Stopped."""
     stop = should_stop or (lambda: False)
     options = list(options)
     up = np.asarray(up, dtype=float)
@@ -291,10 +404,15 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
     n_layers = max(int(np.ceil((high[2] - low[2]) / LAYER_HEIGHT - 1e-6)), 1)
     levels = low[2] + (np.arange(n_layers) + 0.5) * LAYER_HEIGHT
     layers = _Layers(local, triangles, origin, pixel, nu, nv, n_layers)
-    spot_layers = None
-    if spots is not None and len(spots.triangles):
-        spot_layers = _Layers(np.asarray(spots.points, dtype=float) @ frame.T, np.asarray(spots.triangles, dtype=np.int64),
-                              origin, pixel, nu, nv, n_layers)
+
+    def sliced(mesh) -> _Layers:
+        return _Layers(np.asarray(mesh.points, dtype=float) @ frame.T, np.asarray(mesh.triangles, dtype=np.int64),
+                       origin, pixel, nu, nv, n_layers)
+
+    # The spots' squares by infill, lightest first, so the densest wins where they overlap.
+    spot_layers = [(level, sliced(spots.at(level))) for level in spots.levels] if spots is not None else []
+    areas = [a for a in areas if len(a.triangles)]
+    area_layers = [sliced(a) for a in areas]
     ends, _, level = layer_crossings(points, triangles, local[:, 2], levels)
     outline = np.bincount(level, weights=np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1), minlength=n_layers)
     across_u = origin[0] + (np.arange(nu) + 0.5) * pixel
@@ -303,6 +421,7 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
     area = pixel * pixel
     inside_count = 0
     solid_count = np.zeros(len(options))
+    infill_count = np.zeros(len(options))  # the infill squares, each counted as much as it's dense
     seconds = np.zeros(len(options))
 
     for k in range(n_layers):
@@ -333,32 +452,53 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
                 squares = (np.outer(across_u[ii + r0], frame[0]) + np.outer(across_v[jj + c0], frame[1])
                            + levels[k] * frame[2])
                 tally.layer(squares)
-            in_spot = spot_layers.get(k)[window] & inside if spot_layers is not None else None
+            spot = np.zeros(inside.shape)  # the spots' infill, 0 outside them
+            for level, sliced_spots in spot_layers:
+                spot[sliced_spots.get(k)[window] & inside] = level
+            owner = np.full(inside.shape, -1)  # which of your own areas each square is in, -1 for none
+            for a, sliced_area in enumerate(area_layers):
+                owner[sliced_area.get(k)[window] & inside] = a
+            in_area = owner >= 0
+            area_walls = np.array([a.walls for a in areas], dtype=np.int64)
+            area_density = np.array([a.density for a in areas], dtype=float)
             for i, option in enumerate(options):
-                wall = inside & (depth < option.wall_thickness)
-                solid = inside if option.solid else wall | skin
-                rest = inside & ~wall & ~skin  # the infill
-                filled = 0.0  # mm² of it printed solid in the spots
-                if in_spot is not None and not option.solid:
-                    solid = solid | in_spot
-                    filled = float((rest & in_spot).sum()) * area
+                if option.solid or not in_area.any():
+                    wall = inside & (depth < option.wall_thickness)
+                else:  # the walls go round each group of squares with the same wall count
+                    walls = np.where(in_area, area_walls[np.maximum(owner, 0)], option.walls)
+                    wall = np.zeros_like(inside)
+                    for count in np.unique(walls[inside]):
+                        group = inside & (walls == count)
+                        reach = ndimage.distance_transform_edt(group, sampling=pixel) - pixel / 2
+                        wall |= group & (reach < wall_thickness(int(count)))
+                if option.solid:
+                    dense = np.ones(inside.shape)
+                else:  # the option's infill, the spots' where they are, your own areas' in them
+                    dense = np.where(spot > 0, np.maximum(spot, option.density), option.density)
+                    if areas:
+                        dense = np.where(in_area, area_density[np.maximum(owner, 0)], dense)
+                solid = wall | skin | (inside & (dense >= 1.0))
+                rest = inside & ~solid  # the infill
                 solid_count[i] += int(solid.sum())
+                infill_count[i] += float(dense[rest].sum())
                 if tally is not None:
-                    tally.add(i, solid[ii, jj])
+                    stiff = np.where(solid, 1.0, infill_stiffness(dense))
+                    tally.add(i, solid[ii, jj], stiff[ii, jj], in_area[ii, jj])
                 seconds[i] += _layer_seconds(
-                    option, float(outline[k]), wall.sum() * area, (exposed & ~wall).sum() * area,
-                    (skin & ~wall & ~exposed).sum() * area + filled, rest.sum() * area - filled, first=k == 0)
+                    float(outline[k]), wall.sum() * area, (exposed & ~wall).sum() * area,
+                    (solid & ~wall & ~exposed).sum() * area, float(dense[rest].sum()) * area, rest.sum() * area,
+                    first=k == 0)
         layers.forget(k + 1 - BOTTOM_LAYERS)
-        if spot_layers is not None:
-            spot_layers.forget(k + 1)
+        for sliced_more in [*(s for _level, s in spot_layers), *area_layers]:
+            sliced_more.forget(k + 1)
 
-    shares = tally.shares() if tally is not None else [None] * len(options)
+    shares = tally.shares() if tally is not None else [(None, None, None)] * len(options)
     plans = []
     for i, option in enumerate(options):
         solid_share = solid_count[i] / inside_count if inside_count else 1.0
-        plastic = solid_share + (1.0 - solid_share) * min(option.density, 1.0)
+        plastic = (solid_count[i] + infill_count[i]) / inside_count if inside_count else 1.0
         plans.append(PrintPlan(option, part.volume * plastic * density / 1000.0, float(seconds[i]),
-                               float(solid_share), shares[i]))
+                               float(solid_share), *shares[i]))
     return plans
 
 
@@ -437,17 +577,18 @@ class _Layers:
 
 
 class _VoxelTally:
-    """Counts the layer squares that land in each voxel, and how many of those each option
-    prints solid."""
+    """Counts the layer squares that land in each voxel, and for each option how many of those
+    it prints solid, how stiff they are together and how many are in your own areas."""
     FLUSH = 4_000_000  # squares to collect before counting them up
+    KINDS = 3          # solid, stiffness, in your own areas
 
     def __init__(self, model: VoxelModel, n_options: int):
         self.model = model
         self.lookup = model._element_lookup()
         self.count = np.zeros(model.n_elements)
-        self.solid = np.zeros((n_options, model.n_elements))
+        self.sums = np.zeros((n_options, self.KINDS, model.n_elements))
         self._elements: list[np.ndarray] = []
-        self._solid: list[list[np.ndarray]] = [[] for _ in range(n_options)]
+        self._values: list[list[list[np.ndarray]]] = [[[] for _ in range(self.KINDS)] for _ in range(n_options)]
         self._keep = np.zeros(0, dtype=bool)
         self._pending = 0
 
@@ -461,18 +602,23 @@ class _VoxelTally:
         self._elements.append(element[self._keep])
         self._pending += int(self._keep.sum())
 
-    def add(self, option: int, solid: np.ndarray) -> None:
-        """Which of the last layer's squares (in the order given to `layer`) are solid with an option."""
-        self._solid[option].append(solid[self._keep])
-        if option == len(self._solid) - 1 and self._pending >= self.FLUSH:
+    def add(self, option: int, solid: np.ndarray, stiffness: np.ndarray, in_area: np.ndarray) -> None:
+        """For the last layer's squares (in the order given to `layer`) with an option: which
+        are solid, how stiff each is and which are in your own areas."""
+        for kind, values in enumerate((solid, stiffness, in_area)):
+            self._values[option][kind].append(values[self._keep])
+        if option == len(self._values) - 1 and self._pending >= self.FLUSH:
             self._flush()
 
-    def shares(self) -> list[np.ndarray]:
-        """Each voxel's share of solid plastic, for each option. A voxel no square landed in is
-        a sliver at the surface: it's counted solid, as the walls are."""
+    def shares(self) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """For each option, each voxel's share of solid plastic, its stiffness (as a share of
+        solid's) and its share in your own areas. A voxel no square landed in is a sliver at
+        the surface: it's counted solid, as the walls are."""
         self._flush()
+        empty = self.count == 0
         with np.errstate(invalid="ignore", divide="ignore"):
-            return [np.where(self.count > 0, solid / self.count, 1.0) for solid in self.solid]
+            return [tuple(np.where(empty, 0.0 if kind == 2 else 1.0, sums[kind] / self.count)
+                          for kind in range(self.KINDS)) for sums in self.sums]
 
     def _flush(self) -> None:
         if not self._elements:
@@ -480,27 +626,30 @@ class _VoxelTally:
         elements = np.concatenate(self._elements)
         n = self.model.n_elements
         self.count += np.bincount(elements, minlength=n)
-        for i, pieces in enumerate(self._solid):
-            if pieces:
-                self.solid[i] += np.bincount(elements, weights=np.concatenate(pieces).astype(float), minlength=n)
+        for i, kinds in enumerate(self._values):
+            for kind, pieces in enumerate(kinds):
+                if pieces:
+                    self.sums[i, kind] += np.bincount(elements, weights=np.concatenate(pieces).astype(float),
+                                                      minlength=n)
         self._elements = []
-        self._solid = [[] for _ in self._solid]
+        self._values = [[[] for _ in range(self.KINDS)] for _ in self._values]
         self._pending = 0
 
 
-def _layer_seconds(option: InfillOption, outline: float, wall: float, top: float, skin: float, rest: float,
+def _layer_seconds(outline: float, wall: float, top: float, solid: float, sparse: float, rest: float,
                    first: bool = False) -> float:
-    """A rough time for one layer, from the areas (mm²) of its walls, its top surface, its other
-    solid layers and the rest (the infill, or solid infill when it's printed solid), and the
-    length of its outline: each kind of line at its own speed, slowed by starting and
-    stopping (each wall a loop of the outline, the other lines across the layer)."""
+    """A rough time for one layer, from the areas (mm²) of its walls, its top surface, the rest
+    of what's solid (solid layers and solid infill) and its infill (`rest`; `sparse` is that
+    with each square counted as much as it's dense), and the length of its outline: each kind
+    of line at its own speed, slowed by starting and stopping (each wall a loop of the
+    outline, the other lines across the layer)."""
     outer = min(outline, wall / (OUTER_WALL - SQUISH))
     inner = max(wall - outer * (OUTER_WALL - SQUISH), 0.0) / (INNER_WALL - SQUISH)
     top_lines = top / (SOLID_LINE - SQUISH)
-    solid_lines = (skin + (rest if option.solid else 0.0)) / (SOLID_LINE - SQUISH)
-    sparse_lines = 0.0 if option.solid else rest * option.density / (SPARSE_LINE - SQUISH)
+    solid_lines = solid / (SOLID_LINE - SQUISH)
+    sparse_lines = sparse / (SPARSE_LINE - SQUISH)
     loop = max(outline, 1.0)
-    chord = float(np.clip(math.pi * (top + skin + rest) / outline, 1.0, 200.0)) if outline > 0 else 10.0  # average line
+    chord = float(np.clip(math.pi * (top + solid + rest) / outline, 1.0, 200.0)) if outline > 0 else 10.0  # average line
     if first:
         walls_speed, rest_speed, accel = FIRST_LAYER
         t = (_lines(outer + inner, loop, walls_speed, accel)

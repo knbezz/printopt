@@ -344,6 +344,23 @@ def test_solid_where_loaded(panel):
     assert panel.setup.solid_spots is SPOTS and panel.edits == [1] * 5
 
 
+def test_denser_where_loaded(panel):
+    half = SolidSpots(SPOTS.points, SPOTS.triangles, np.full(4, 0.5))
+    rows = spotted_rows()
+    option = OPTIONS["walls4"]
+    choice = InfillChoice(option, None, PrintPlan(option, 13.6, 24 * 60.0, 0.6, None), half)
+    rows.insert(3, (choice, fake_check("All load cases", 4.1, 4.0)))
+    panel.show_infill(rows, spots_note="Solid spots don't pay off here.")
+    texts = [panel.infill_list.item(i).text() for i in range(panel.infill_list.count())]
+    assert texts[3].startswith("4 walls, 15% infill, denser where loaded · 14 g")
+    note = panel.infill_note.text()
+    assert ("“Solid where loaded” and “denser where loaded” print the infill solid or denser (30% or 50%, or solid) "
+            "only in spots") in note and "Solid spots don't pay off here." in note
+    panel.infill_list.setCurrentRow(3)
+    assert panel.setup.infill == "walls4" and panel.setup.solid_spots is half
+    assert panel.infill_combo.currentText() == "4 walls, 15% infill, denser where loaded"
+
+
 def test_solid_spots_are_only_for_walls_and_infill(panel):
     panel.setup.solid_spots = SPOTS  # left over from before the infill was set to solid
     panel.refresh()
@@ -440,8 +457,9 @@ def test_the_note_says_when_the_infill_is_lighter_than_was_tested(panel):
 def test_the_note_says_when_solid_spots_dont_pay_off(panel):
     panel.show_infill(fake_rows(), spots_note="Solid spots don't pay off here.")
     assert "Solid spots don't pay off here." in panel.infill_note.text()
-    panel.show_infill(spotted_rows(), spots_note="Solid spots don't pay off here.")  # it found some after all
-    assert "pay off" not in panel.infill_note.text()
+    # The notes are each for an option it found no spots for, so they show next to those it found.
+    panel.show_infill(spotted_rows(), spots_note="Solid spots don't pay off here.")
+    assert "pay off" in panel.infill_note.text() and "amber" in panel.infill_note.text()
 
 
 def test_when_none_holds_the_note_says_so(panel):
@@ -483,10 +501,16 @@ def test_the_export_notes_say_what_bambu_studio_gets():
     assert "as a project" in notes[0] and len(notes) == 2 and "support blocker" in notes[1]
     (note,) = slicer_notes(OPTIONS["solid"], stl=False, smooth=False)
     assert note.startswith("The part comes with 100% infill set")
-    (note,) = slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=2)
+    (note,) = slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=[1.0, 1.0])
     assert ("and 0.2 mm layers, and 2 solid spots (modifiers set to 100% infill where it's loaded most) set for "
             "Bambu Studio") in note
-    assert "and a solid spot (a modifier set" in slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=1)[0]
+    assert "and a solid spot (a modifier set" in slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=[1])[0]
+    (note,) = slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=[0.5, 1.0, 0.5], areas=2)
+    assert ("and 0.2 mm layers, and 3 denser spots (modifiers set to 50% or 100% infill where it's loaded most), and "
+            "your 2 own infill areas (modifiers with their own walls and infill) set for Bambu Studio") in note
+    (note,) = slicer_notes(OPTIONS["standard"], stl=False, smooth=False, spots=[0.3], areas=1)
+    assert ("a denser spot (a modifier set to 30% infill where it's loaded most), and your own infill area (a "
+            "modifier with its own walls and infill) set") in note
 
 
 def test_with_an_stl_the_notes_say_what_to_set_in_bambu_studio():
@@ -498,8 +522,10 @@ def test_with_an_stl_the_notes_say_what_to_set_in_bambu_studio():
     assert len(notes) == 2 and "paint the smooth faces" in notes[1]
     (note,) = slicer_notes(OPTIONS["solid"], stl=True, smooth=False)
     assert "set the infill to 100%" in note
-    notes = slicer_notes(OPTIONS["standard"], stl=True, smooth=False, spots=2)
+    notes = slicer_notes(OPTIONS["standard"], stl=True, smooth=False, spots=[1.0, 1.0])
     assert len(notes) == 2 and "solid spots" in notes[1] and "export a 3MF" in notes[1]
+    notes = slicer_notes(OPTIONS["standard"], stl=True, smooth=False, spots=[0.5], areas=1)
+    assert notes[1] == "Nor the denser spots it needs to hold or your own infill areas: export a 3MF to keep them."
 
 
 def test_comparing_runs_in_the_background(app, bracket, monkeypatch):

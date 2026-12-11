@@ -29,7 +29,7 @@ from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkMapper, vtkRenderer
 
 from . import navigation as nav
 from .geometry import Part
-from .infill import SolidSpots
+from .infill import InfillArea, SolidSpots
 from .overlays import layer_lines, layer_note, layer_spacing
 from .viewcube import Hit, ViewCube
 
@@ -54,9 +54,13 @@ INK_SECONDARY = "#666666"
 BED_COLOR = "#8d96a5"
 GHOST_COLOR = "#8d96a5"  # the original part, faintly behind an optimized shape
 # Solid spots (infill.SolidSpots) are inside the part, so they're drawn over it, see-through:
-# amber, which stands out from the blues of the stress map and the gray part.
+# amber, which stands out from the blues of the stress map and the gray part; fainter where
+# they're less dense. Your own infill areas likewise, in their faces' color (overlays.ROLE_COLORS).
 SPOTS_COLOR = "#f0a020"
 SPOTS_OPACITY = 0.5
+LESS_DENSE_OPACITY = 0.3
+AREA_COLOR = "#d04aa0"
+AREA_OPACITY = 0.3
 # Layer lines are see-through, black over light colors and white over dark ones (by luminance,
 # 0-1), so they darken or lighten whatever is under them, in light or shadow.
 LIGHT_SURFACE = 0.3
@@ -134,7 +138,7 @@ class PartView(QWidget):
         self._layers_up = None        # the print direction they're drawn for
         self._layer_triangles = None  # the part's triangle under each of their points
         self._spots_renderer = None   # draws the solid spots over everything else, see set_spots
-        self._spots: SolidSpots | None = None
+        self._spots = None  # what set_spots shows
 
         self._picker = vtkCellPicker()
         self._picker.SetTolerance(0.0005)
@@ -439,16 +443,18 @@ class PartView(QWidget):
                                   name="bed-edge", reset_camera=False, render=False)
         self.plotter.render()
 
-    def set_spots(self, spots: SolidSpots | None) -> None:
-        """Show solid spots through the part, like an x-ray (None hides them). They're drawn
-        on a layer of their own over everything else, with the same camera, so the part
-        doesn't hide them; only their sides facing the camera, so they look even."""
-        if spots == self._spots:
+    def set_spots(self, spots: SolidSpots | None, areas: list[InfillArea] = ()) -> None:
+        """Show solid spots and your own infill areas through the part, like an x-ray (None and
+        none hide them). They're drawn on a layer of their own over everything else, with the
+        same camera, so the part doesn't hide them; only their sides facing the camera, so
+        they look even."""
+        key = (spots, tuple((id(a.points), a.walls, a.density) for a in areas))
+        if self._spots is not None and key[0] == self._spots[0] and key[1] == self._spots[1]:
             return
-        self._spots = spots
+        self._spots = key
         renderer = self._spots_renderer
         if renderer is None:
-            if spots is None:
+            if spots is None and not areas:
                 return
             renderer = self._spots_renderer = vtkRenderer()
             renderer.SetLayer(SPOTS_LAYER)  # over the rest, which it keeps (only its own depth starts over)
@@ -456,14 +462,18 @@ class PartView(QWidget):
             self.plotter.render_window.AddRenderer(renderer)
         renderer.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
         renderer.RemoveAllViewProps()
+        shown = [(a, AREA_COLOR, AREA_OPACITY) for a in areas]
         if spots is not None:
-            faces = np.hstack([np.full((len(spots.triangles), 1), 3), spots.triangles]).ravel()
-            mesh = pv.PolyData(np.asarray(spots.points, dtype=float), faces).compute_normals(
+            shown += [(spots.at(level), SPOTS_COLOR, SPOTS_OPACITY if level >= 1.0 else LESS_DENSE_OPACITY)
+                      for level in spots.levels]
+        for item, color, opacity in shown:
+            faces = np.hstack([np.full((len(item.triangles), 1), 3), item.triangles]).ravel()
+            mesh = pv.PolyData(np.asarray(item.points, dtype=float), faces).compute_normals(
                 cell_normals=False, split_vertices=False, auto_orient_normals=False)
             actor = pv.Actor(mapper=pv.DataSetMapper(mesh))
             actor.mapper.scalar_visibility = False
-            actor.prop.color = SPOTS_COLOR
-            actor.prop.opacity = SPOTS_OPACITY
+            actor.prop.color = color
+            actor.prop.opacity = opacity
             actor.prop.backface_culling = True
             actor.SetPickable(False)
             renderer.AddActor(actor)

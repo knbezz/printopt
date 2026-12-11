@@ -124,7 +124,8 @@ def design_rules(part: Part, setup: Setup, model: VoxelModel) -> tuple[np.ndarra
     used |= {f for case in setup.cases for load in case.loads for f in load.features}
     skin(used, DEFAULT_KEEP_IN_MM)
     for zone in setup.zones:
-        skin(zone.features, zone.thickness if zone.kind == "keep_in" else DEFAULT_KEEP_IN_MM)
+        if zone.kind != "infill":  # an infill area only changes how it's printed
+            skin(zone.features, zone.thickness if zone.kind == "keep_in" else DEFAULT_KEEP_IN_MM)
     for hole in _bolt_holes(part, setup):
         rel = centers - hole.axis_point
         t = rel @ hole.axis_dir

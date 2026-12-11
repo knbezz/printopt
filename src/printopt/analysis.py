@@ -33,6 +33,7 @@ from .geometry import Feature, Part
 from .infill import (
     OPTIONS,
     SOLID,
+    SPOT_LEVELS,
     InfillOption,
     PrintPlan,
     SolidSpots,
@@ -112,7 +113,8 @@ class AnalysisResult:
     draft: AnalysisResult | None = field(default=None, repr=False)  # at Fine: the same setup at Draft
     infill: str = SOLID       # how it's filled: a key of infill.OPTIONS, or your own (infill.custom_key)
     shell: np.ndarray | None = field(default=None, repr=False)  # (ne,) each voxel's share of walls and solid layers; None: solid
-    spots: bool = False       # with walls and infill: whether it has solid spots too (see infill.SolidSpots)
+    spots: str = ""           # with walls and infill: how its spots print ("solid where loaded"), "" if none (infill.SolidSpots)
+    areas: int = 0            # with walls and infill: how many infill areas of your own it has (infill.InfillArea)
     _labels: tuple | None = field(default=None, repr=False)
     _held_tree: cKDTree | None = field(default=None, repr=False)
     _outer: np.ndarray | None = field(default=None, repr=False)
@@ -218,7 +220,26 @@ def solve_signature(setup: Setup) -> str:
         data["print_up"] = [round(float(v), 6) for v in setup.print_up_vector()]
         if setup.spots() is not None:
             data["solid_spots"] = setup.spots().digest
+        if setup.infill_areas():
+            data["areas"] = _area_signature(setup)
     return json.dumps(data)
+
+
+def _area_signature(setup: Setup) -> list:
+    """What the analysis takes from your own infill areas (all of them, printed solid or not)."""
+    return [[sorted(z.features), round(float(z.thickness), 4), z.walls, z.percent]
+            for z in setup.zones if z.kind == "infill"]
+
+
+def infill_areas(part: Part, setup: Setup) -> list:
+    """The setup's infill areas as shapes (output.infill_areas), or AnalysisError if one can't be made."""
+    if not setup.infill_areas():
+        return []
+    from .output import ShapeError, infill_areas  # here, so the analysis doesn't load the meshing code otherwise
+    try:
+        return infill_areas(part, setup)
+    except ShapeError as exc:
+        raise AnalysisError(str(exc)) from exc
 
 
 def print_pixel(part: Part) -> float:
@@ -239,8 +260,8 @@ def run_analysis(part: Part, setup: Setup, material: Material = PLA_BASIC,
     walls and infill: Draft's voxels are too big for the walls, so it says nothing about Fine's.
 
     With walls and infill (setup.infill), each voxel is as stiff as its share of walls and
-    solid layers (and solid spots), for the print direction, and of the softer infill
-    (infill.plan_prints)."""
+    solid layers, for the print direction, and of the softer infill, as dense as the option's,
+    the solid spots' or your own infill areas' (infill.plan_prints)."""
     start = time.perf_counter()
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
@@ -265,12 +286,14 @@ def run_analysis(part: Part, setup: Setup, material: Material = PLA_BASIC,
     model, held, notes = voxel_model(part, setup, h)
     if stop():
         raise Stopped()
-    shell = None
+    plan = None
     if not option.solid:
         onward(f"Finding the walls and infill ({option.label})", 0.03)
-        shell = plan_prints(part, setup.print_up_vector(), [option], print_pixel(part), model, material.density,
-                            stop, spots=setup.spots())[0].voxel_share
-    result = analyze_model(part, setup, model, held, notes, material, onward, should_stop, start, shell=shell)
+        plan = plan_prints(part, setup.print_up_vector(), [option], print_pixel(part), model, material.density,
+                           stop, spots=setup.spots(), areas=infill_areas(part, setup))[0]
+    result = analyze_model(part, setup, model, held, notes, material, onward, should_stop, start,
+                           shell=None if plan is None else plan.voxel_share,
+                           stiffness=None if plan is None else plan.voxel_stiffness)
     result.draft = draft
     return result
 
@@ -330,10 +353,12 @@ class Reuse:
 def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray, notes=(),
                   material: Material = PLA_BASIC, progress=None, should_stop=None,
                   start: float | None = None, shell: np.ndarray | None = None,
-                  reuse: Reuse | None = None) -> AnalysisResult:
+                  reuse: Reuse | None = None, stiffness: np.ndarray | None = None) -> AnalysisResult:
     """Solve every load case on these voxels (see run_analysis). Solid, unless given `shell`:
-    each voxel's share of walls and solid layers when printed with setup.infill. With
-    `reuse`, it uses and leaves what it holds (see Reuse)."""
+    each voxel's share of walls and solid layers when printed with setup.infill, and
+    `stiffness`, each voxel's stiffness as a share of solid's (infill.PrintPlan.voxel_stiffness;
+    without it, the rest is the option's infill). With `reuse`, it uses and leaves what it
+    holds (see Reuse)."""
     start = time.perf_counter() if start is None else start
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
@@ -341,7 +366,12 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
     checked, reach = checked_voxels(model, held)
     always, resting = _split_held(part, setup, model, held)
     option = infill_option(setup.infill) if shell is not None else OPTIONS[SOLID]
-    scale = None if option.solid else model.fill * (shell + (1.0 - shell) * option.infill_scale)
+    if option.solid:
+        scale = None
+    elif stiffness is not None:
+        scale = model.fill * stiffness
+    else:
+        scale = model.fill * (shell + (1.0 - shell) * option.infill_scale)
 
     report(f"Setting up the solver ({model.n_elements:,} voxels)", 0.05)
     reuse = reuse if reuse is not None else Reuse()
@@ -402,7 +432,8 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
     signature = solve_signature(setup if not option.solid else replace(setup, infill=SOLID))
     reuse.last = AnalysisResult(model, results, held, checked, signature, time.perf_counter() - start,
                                 notes=notes, margin=reach, infill=option.key, shell=None if option.solid else shell,
-                                spots=not option.solid and setup.spots() is not None)
+                                spots="" if option.solid or setup.spots() is None else setup.spots().label,
+                                areas=0 if option.solid else len(setup.infill_areas()))
     return reuse.last
 
 
@@ -601,7 +632,7 @@ def worst_of(checks: list[CaseCheck]) -> CaseCheck | None:
 
 SPOTS_FROM = 0.75   # of compare_infill's progress bar: where looking for solid spots starts
 SPOT_MARGIN = 2.5   # mm: a solid spot reaches this far past the voxels that are too weak (so it's 5 mm across or more)
-SPOT_ROUNDS = 4     # most times the spots are made bigger and the part analyzed again
+SPOT_ROUNDS = 6     # most times the spots are made denser or bigger and the part analyzed again
 
 
 @dataclass
@@ -610,28 +641,30 @@ class InfillChoice:
     option: InfillOption
     result: AnalysisResult
     plan: PrintPlan  # its weight and print time
-    spots: SolidSpots | None = None  # solid where it's loaded most (see solid_spots)
+    spots: SolidSpots | None = None  # denser where it's loaded most (see solid_spots)
 
     @property
     def label(self) -> str:
-        return f"{self.option.label}, solid where loaded" if self.spots is not None else self.option.label
+        return f"{self.option.label}, {self.spots.label}" if self.spots is not None else self.option.label
 
 
 @dataclass
 class InfillComparison:
     choices: list[InfillChoice]  # lightest first: infill.OPTIONS, your own and any solid spots
     signature: str               # the setup it was made for, see compare_signature
-    note: str = ""               # how the search for solid spots went, when it didn't add a choice
-    # What the search for solid spots went by, when it looked for them (see spots_basis):
+    note: str = ""               # how the searches for solid spots went, when they didn't add a choice
+    # What each search for solid spots went by, by the option it was for (see spots_basis):
     # comparing again (with your own walls and infill added, say) reuses them if it's the same.
-    spots_for: str | None = None
+    spots_for: dict[str, str] = field(default_factory=dict)
+    spot_notes: dict[str, str] = field(default_factory=dict)  # each search's note, by option
 
 
 def compare_signature(setup: Setup) -> str:
     """Everything a comparison of walls and infill depends on, besides the part: the setup (at
-    Fine) and the print direction. The safety factors only change the check."""
+    Fine), your own infill areas and the print direction. The safety factors only change the check."""
     return json.dumps({
         "solve": solve_signature(replace(setup, detail="fine", infill=SOLID)),
+        "areas": _area_signature(setup),
         "print_up": [round(float(v), 6) for v in setup.print_up_vector()],
     })
 
@@ -650,12 +683,13 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
                    material: Material = PLA_BASIC, progress=None, should_stop=None,
                    previous: InfillComparison | None = None) -> InfillComparison:
     """Analyze the part at Fine with each of compared_options, printed in the setup's print
-    direction, and work out each one's weight and print time. If the lightest doesn't hold
-    but a heavier one does, it also looks for solid spots that make the lightest hold, for
-    less plastic (see solid_spots). Analyses in `known` (by their signature) are used instead
-    of analyzing again, and so are the solid spots of a `previous` comparison of the same
-    setup, if they'd be looked for the same way. `progress(text, fraction)` reports how far
-    it is; `should_stop()` returning True stops it with Stopped."""
+    direction (with your own infill areas), and work out each one's weight and print time. If
+    some option holds, then for each lighter one that doesn't, it also looks for solid spots
+    that make it hold for less plastic than the lightest that holds (see solid_spots).
+    Analyses in `known` (by their signature) are used instead of analyzing again, and so are
+    the solid spots of a `previous` comparison of the same setup, if they'd be looked for the
+    same way. `progress(text, fraction)` reports how far it is; `should_stop()` returning True
+    stops it with Stopped."""
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
     known = known or {}
@@ -684,39 +718,53 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
             report(f"Making voxels ({h:g} mm)", done)
             model, held, notes = voxel_model(part, fine, h)
     report("Finding the walls and infill", done + 0.02 * end)
-    plans = plan_prints(part, fine.print_up_vector(), options, print_pixel(part), model, material.density, stop)
+    areas = infill_areas(part, replace(fine, infill="standard"))  # the same for every option with walls and infill
+    plans = plan_prints(part, fine.print_up_vector(), options, print_pixel(part), model, material.density, stop,
+                        areas=areas)
     done += 0.05 * end
     span = (end - done) / max(len(others), 1)
     for n, option in enumerate(others):
         base = done + n * span
+        plan = plans[options.index(option)]
         results[option.key] = analyze_model(
             part, setups[option.key], model, held, notes, material,
             lambda text, f, base=base, label=option.label: report(f"{label}: {text}", base + span * f),
-            should_stop, shell=plans[options.index(option)].voxel_share, reuse=reuse)
+            should_stop, shell=plan.voxel_share, reuse=reuse, stiffness=plan.voxel_stiffness)
     choices = sorted((InfillChoice(o, results[o.key], plans[i]) for i, o in enumerate(options)),
                      key=lambda c: c.plan.grams)
 
     holding = [c for c in choices if all(k.ok for k in check(c.result, part, setups[c.option.key], material))]
-    lightest, note, spots_for = choices[0], "", None
-    if holding and holding[0] is not lightest:
-        spots_for = spots_basis(setup, lightest, holding[0])
-        if previous is not None and previous.signature == signature and previous.spots_for == spots_for:
-            spotted, note = next((c for c in previous.choices if c.spots is not None), None), previous.note
-        else:
-            spotted, note = solid_spots(part, setups[lightest.option.key], lightest.result, material, known,
-                                        holding[0], lambda text, f: report(f"Solid spots: {text}", end + (1 - end) * f),
-                                        should_stop, reuse)
-        if spotted is not None:
-            choices = sorted([*choices, spotted], key=lambda c: c.plan.grams)
+    spots_for: dict[str, str] = {}
+    spot_notes: dict[str, str] = {}
+    if holding:
+        rival = holding[0]
+        weak = [c for c in choices if c.plan.grams < rival.plan.grams and c not in holding]
+        for n, choice in enumerate(weak):
+            key = choice.option.key
+            spots_for[key] = spots_basis(setup, choice, rival)
+            if previous is not None and previous.signature == signature and previous.spots_for.get(key) == spots_for[key]:
+                spotted = next((c for c in previous.choices if c.spots is not None and c.option.key == key), None)
+                note = previous.spot_notes.get(key, "")
+            else:
+                low, high = end + (1 - end) * n / len(weak), end + (1 - end) * (n + 1) / len(weak)
+                spotted, note = solid_spots(
+                    part, setups[key], choice.result, material, known, rival,
+                    lambda text, f, low=low, high=high, label=choice.option.label:
+                        report(f"Solid spots for {label}: {text}", low + (high - low) * f),
+                    should_stop, reuse)
+            if spotted is not None:
+                choices = sorted([*choices, spotted], key=lambda c: c.plan.grams)
+            elif note:
+                spot_notes[key] = note
     report("Done", 1.0)
-    return InfillComparison(choices, signature, note, spots_for)
+    return InfillComparison(choices, signature, " ".join(spot_notes.values()), spots_for, spot_notes)
 
 
-def spots_basis(setup: Setup, lightest: InfillChoice, rival: InfillChoice) -> str:
+def spots_basis(setup: Setup, choice: InfillChoice, rival: InfillChoice) -> str:
     """What looking for solid spots goes by, besides what compare_signature has: the option
     they're for, the rival they have to be lighter than, and how much each load case needs to
     hold (the safety factors)."""
-    return json.dumps({"lightest": lightest.option.key, "rival": rival.option.key,
+    return json.dumps({"option": choice.option.key, "rival": rival.option.key,
                        "factors": [round(setup.case_safety_factor(case), 6) for case in setup.cases]})
 
 
@@ -725,33 +773,43 @@ def spots_basis(setup: Setup, lightest: InfillChoice, rival: InfillChoice) -> st
 def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Material = PLA_BASIC,
                 known: dict[str, AnalysisResult] | None = None, rival: InfillChoice | None = None,
                 progress=None, should_stop=None, reuse: Reuse | None = None) -> tuple[InfillChoice | None, str]:
-    """Spots to print solid so the part holds printed with setup.infill, which it doesn't
+    """Spots to print denser so the part holds printed with setup.infill, which it doesn't
     alone (`first` is its analysis at Fine, without spots). Returns that as a choice, and a
     note for the user when there's none.
 
     The voxels at the corners using more than their allowed strength (in any load case) get a
-    solid blob reaching SPOT_MARGIN past them, and the part is analyzed again with it. Solid
-    infill stiffens the spot, so less of the load stretches it (the infill breaks at the same
-    stretch as solid plastic, see check). That's repeated, adding the voxels still too weak,
-    until it holds, for at most SPOT_ROUNDS rounds. If the voxels too weak are all in the
-    spots already, the spots grow by SPOT_MARGIN instead. It gives up once the spots make it
-    as heavy as `rival`, a heavier option that holds without spots, or once all of it prints
-    solid. Each round starts from the one before (see Reuse); `reuse` can bring a solver for
-    these voxels."""
+    blob reaching SPOT_MARGIN past them, at the lightest of infill.SPOT_LEVELS above the
+    option's infill, and the part is analyzed again with it. Denser infill stiffens the spot,
+    so less of the load stretches it (the infill breaks at the same stretch as solid plastic,
+    see check). That's repeated until it holds, for at most SPOT_ROUNDS rounds: voxels still
+    too weak outside the spots get spots of their own, and a spot with voxels still too weak
+    in it gets the next level of infill, or once it's solid, grows by SPOT_MARGIN. Your own
+    infill areas win over spots, so voxels in them get none. It gives up once the spots make
+    it as heavy as `rival`, a heavier option that holds without spots, or once there's
+    nothing more to make denser or bigger. Each round starts from the one before (see Reuse);
+    `reuse` can bring a solver for these voxels."""
     from .output import ShapeError, part_solid, spot_blobs  # here, so the analysis doesn't load the meshing code
 
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
     known = known or {}
     option = infill_option(setup.infill)
+    levels = [level for level in SPOT_LEVELS if level > option.density + 1e-9]
+    if not levels:
+        return None, f"Solid spots can't help {option.label}: its infill is solid already."
     model, held = first.model, first.held
     notes = _voxel_notes(first, setup)
     reuse = reuse if reuse is not None else Reuse()
+    up, pixel = setup.print_up_vector(), print_pixel(part)
+    areas = infill_areas(part, setup)
+    free = np.ones(model.n_elements, dtype=bool)  # not in your own areas, so a spot changes them
+    if areas:
+        free = plan_prints(part, up, [option], pixel, model, material.density, stop, areas=areas)[0].voxel_areas < 0.5
     try:
         shape = part_solid(part)
     except ShapeError as exc:
         return None, f"Solid spots can't be made for this part: {exc}"
-    core = np.zeros(model.n_elements, dtype=bool)
+    level = np.zeros(model.n_elements, dtype=np.int64)  # each voxel's spot: 0 for none, k for levels[k - 1]
     current, result, plan = replace(setup, solid_spots=None), first, None
     for round_ in range(SPOT_ROUNDS + 1):
         checks = check(result, part, current, material)
@@ -767,33 +825,52 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
         for c in checks:
             over |= np.nan_to_num(c.use, nan=0.0) > 100.0
         weak = over[model.connectivity].any(axis=1)
-        if (weak & ~core).any():
-            grown = core | weak
-        elif core.any():
-            grown = _near(model, core, SPOT_MARGIN)
-        else:
-            break  # nothing to make spots around
-        if not (grown & ~core).any():  # all of it prints solid already
-            break
-        core = grown
+        if not (weak & free).any() and (weak & ~free).any():
+            return None, (f"Solid spots can't make {option.label} hold: it's too weak inside your own infill area, "
+                          "which they leave as it is. Give the area more walls or infill.")
+        denser = _denser_spots(model, level, weak & free, len(levels), free)
+        if np.array_equal(denser, level):
+            break  # nothing more to make denser or bigger
+        level = denser
         try:
-            spots = spot_blobs(model, core, SPOT_MARGIN, shape)
+            spots = SolidSpots.joined(spot_blobs(model, level == k, SPOT_MARGIN, shape, levels[k - 1])
+                                      for k in range(1, len(levels) + 1) if (level == k).any())
         except ShapeError as exc:
             return None, f"Solid spots couldn't be made: {exc}"
         current = replace(setup, solid_spots=spots)
-        plan = plan_prints(part, current.print_up_vector(), [option], print_pixel(part), model, material.density,
-                           stop, spots=spots)[0]
+        plan = plan_prints(part, up, [option], pixel, model, material.density, stop, spots=spots, areas=areas)[0]
         if rival is not None and plan.grams >= rival.plan.grams:
-            return None, (f"Solid spots don't pay off here: to make {option.label} hold, so much would print solid "
-                          f"that it weighs more than {rival.label}.")
+            return None, (f"Solid spots don't pay off here: to make {option.label} hold, the spots would make it "
+                          f"weigh more than {rival.label}.")
         reuse.last = result  # where this round starts from
         result = known.get(solve_signature(current)) or analyze_model(
             part, current, model, held, notes, material,
             lambda text, f, base=base: report(f"Round {round_ + 1}: {text}", base + span * f),
-            should_stop, shell=plan.voxel_share, reuse=reuse)
+            should_stop, shell=plan.voxel_share, reuse=reuse, stiffness=plan.voxel_stiffness)
     worst = worst_of(checks)
-    return None, (f"Even with solid spots, {option.label} doesn't hold: with the biggest it tried, it holds "
+    return None, (f"Even with solid spots, {option.label} doesn't hold: with the most it tried, it holds "
                   f"{worst.holds:.1f}×, and needs {worst.required:g}×.")
+
+
+def _denser_spots(model: VoxelModel, level: np.ndarray, weak: np.ndarray, top: int, free: np.ndarray) -> np.ndarray:
+    """The spots' levels for the next round of solid_spots (see there), from this round's
+    `level` and the voxels still too `weak`. Spots are the voxels touching each other (at a
+    face, an edge or a corner); spots only grow into `free` voxels."""
+    level = level.copy()
+    was = level > 0
+    level[weak & ~was] = 1
+    grid = np.zeros(model.shape, dtype=bool)
+    grid[tuple(model.elements[level > 0].T)] = True
+    labels, _ = ndimage.label(grid, structure=np.ones((3, 3, 3), dtype=bool))
+    spot = labels[tuple(model.elements.T)]
+    for label in np.unique(spot[weak & was]):
+        members = spot == label
+        highest = int(level[members].max())
+        if highest < top:
+            level[members] = highest + 1
+        else:  # solid already: bigger
+            level[_near(model, members, SPOT_MARGIN) & free & (level < top)] = top
+    return level
 
 
 def _voxel_notes(result: AnalysisResult, setup: Setup) -> list[str]:

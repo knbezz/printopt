@@ -36,6 +36,7 @@ from .infill import (
     CUSTOM_PERCENT,
     CUSTOM_WALLS,
     OPTIONS,
+    SPOT_LEVELS,
     TESTED_FROM,
     TOP_LAYERS,
     InfillOption,
@@ -127,7 +128,6 @@ def infill_text(option: InfillOption) -> str:
 
 
 SPOTS_ITEM = "solid spots"  # the Infill setting's item for the infill picked with its solid spots
-SPOTS_LABEL = "solid where loaded"
 CUSTOM_ITEM = "custom"      # the Infill setting's "Custom…" item, before you've made your own
 UNTESTED = (f"Below {TESTED_FROM:.0%} infill the strength is a guess: the published tests went down to "
             f"{TESTED_FROM:.0%}.")
@@ -390,7 +390,7 @@ class AnalysisPanel(QWidget):
         at = max(combo.findData(option.key), 0)
         if self.setup.spots() is not None:
             at += 1
-            combo.insertItem(at, f"{option.label}, {SPOTS_LABEL}", SPOTS_ITEM)
+            combo.insertItem(at, f"{option.label}, {self.setup.spots().label}", SPOTS_ITEM)
         combo.setCurrentIndex(at)
         self.custom_row.setVisible(option.custom)
         self.custom_note.setVisible(option.custom and option.untested)
@@ -541,11 +541,23 @@ class AnalysisPanel(QWidget):
             self.infill_list.setFixedHeight(height + 2 * self.infill_list.frameWidth() + 2)
             note = (f"Gyroid infill, with {TOP_LAYERS} solid layers under the top and {BOTTOM_LAYERS} over the "
                     "bottom. Print times are rough, without heating up. Click one to print with it.")
-            if any(choice.spots is not None for choice, _worst in rows):
-                note += (f" “{SPOTS_LABEL.capitalize()}” prints the infill solid only in spots around where it's "
-                         "loaded most, shown in amber when it's picked. The 3MF gets them as modifiers.")
-            elif spots_note:
+            labels = sorted({choice.spots.label for choice, _worst in rows if choice.spots is not None},
+                            reverse=True)  # "solid where loaded" first
+            if labels:
+                levels = " or ".join(f"{level:.0%}" for level in SPOT_LEVELS if level < 1.0)
+                named = " and ".join(f"“{label}”" for label in labels)
+                named = named[0] + named[1].upper() + named[2:]
+                how = {"solid where loaded": "solid", "denser where loaded": f"denser ({levels}, or solid)"}
+                note += (f" {named} print{'s' if len(labels) == 1 else ''} the infill "
+                         f"{' or '.join(how[label] for label in labels)} only in spots around where it's loaded "
+                         "most, shown in amber when it's picked. The 3MF gets them as modifiers.")
+            if spots_note:
                 note += " " + spots_note
+            areas = len(self.setup.infill_areas())
+            if areas:
+                note += (" Your own infill area prints with its own walls and infill in all of them but Solid." if
+                         areas == 1 else
+                         " Your own infill areas print with their own walls and infill in all of them but Solid.")
             if any(choice.option.untested for choice, _worst in rows):
                 note += " " + UNTESTED
             custom = custom_option(self.setup.custom_infill)
@@ -785,7 +797,10 @@ class ResultsBox(QGroupBox):
         elif self._result is not None:
             model = self._result.model
             option = infill_option(self._result.infill)
-            spots = f", {SPOTS_LABEL}" if self._result.spots else ""
+            spots = f", {self._result.spots}" if self._result.spots else ""
+            areas = self._result.areas
+            if areas:
+                spots += ", with your own infill area" if areas == 1 else f", with your {areas} own infill areas"
             filled = "" if option.solid else f"Printed with {option.label} (gyroid){spots}. "
             if option.untested:
                 filled += UNTESTED + " "

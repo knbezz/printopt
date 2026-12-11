@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # must be set before Qt s
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel, QSpinBox
 
 from printopt import samples
 from printopt.geometry import part_from_shape
@@ -49,7 +49,8 @@ def test_buttons_follow_the_selection(panel, bracket):
     h = holes(bracket)
     assert enabled(panel) == set()
     panel.set_selection([h["Hole Ø5.5 mm #1"], h["Hole Ø5.5 mm #2"]])
-    assert enabled(panel) == {"fixed", "bolted", "rests", "force", "smooth", "keep_in"}  # bolt load and torque: one hole
+    # Bolt load and torque take one hole.
+    assert enabled(panel) == {"fixed", "bolted", "rests", "force", "smooth", "keep_in", "infill"}
     panel.set_selection([h["Hole Ø6.5 mm"]])
     assert enabled(panel) == set(panel.add_buttons)
 
@@ -67,6 +68,25 @@ def test_add_and_edit_a_bolt_load(panel, bracket):
     assert load.amount == 3
     assert listed(panel) == ["Bolt load 3 kg down: Hole Ø6.5 mm"]
     assert panel.edits
+
+
+def test_add_and_edit_an_infill_area(panel, bracket):
+    m6 = holes(bracket)["Hole Ø6.5 mm"]
+    panel.set_selection([m6])
+    panel.add_item("infill")
+    (zone,) = panel.setup.zones
+    assert (zone.kind, zone.features, zone.thickness, zone.walls, zone.percent) == ("infill", [m6], 5.0, 4, 40)
+    assert panel.editor_box.title() == "Infill area"
+    notes = [label.text() for label in panel.editor_box.findChildren(QLabel)]
+    assert any("changes nothing until you pick walls and infill" in n for n in notes)  # it prints solid
+    (depth,) = panel.editor_box.findChildren(QDoubleSpinBox)
+    walls, percent = panel.editor_box.findChildren(QSpinBox)
+    depth.setValue(3)
+    walls.setValue(6)
+    percent.setValue(70)
+    assert (zone.thickness, zone.walls, zone.percent) == (3.0, 6, 70)
+    assert listed(panel) == ["Infill area 3 mm deep, 6 walls, 70%: Hole Ø6.5 mm"]
+    assert len(panel.edits) == 4  # adding it, and each change
 
 
 def test_selecting_other_faces_leaves_the_editor(panel, bracket):

@@ -12,12 +12,13 @@ from build123d import Box
 
 from printopt import samples
 from printopt.geometry import part_from_shape, print_mesh
-from printopt.infill import OPTIONS, SolidSpots
+from printopt.infill import OPTIONS, InfillArea, SolidSpots
 from printopt.output import (
-    CORE_NAMESPACE, MODEL_SETTINGS, PLATE, FinishedShape, ShapeError, bambu_settings, finished_shape, fits_plate,
-    part_as_is, part_solid, placed_on_plate, plate_spin, print_rotation, solid_of, spot_blobs, thin_spots,
-    write_print_file,
+    CORE_NAMESPACE, MODEL_SETTINGS, PLATE, FinishedShape, ShapeError, area_shape, bambu_settings, finished_shape,
+    fits_plate, infill_areas, part_as_is, part_solid, placed_on_plate, plate_spin, print_rotation, solid_of,
+    spot_blobs, thin_spots, write_print_file,
 )
+from printopt.project import Setup, Zone
 from printopt.voxels import voxelize
 
 NS = {"m": CORE_NAMESPACE}
@@ -362,6 +363,53 @@ def test_solid_spots_are_modifiers_set_to_100_percent_infill(tmp_path, up):
     for n, part in enumerate(parts[1:], start=1):
         assert {m.get("key"): m.get("value") for m in part.findall("metadata")} == {
             "name": f"Solid spot {n}", "sparse_infill_density": "100%", "sparse_infill_pattern": "zig-zag"}
+
+
+def test_denser_spots_and_your_own_areas_are_modifiers_with_their_own_settings(tmp_path):
+    bar = bar_shape(40, 20, 10)
+    solid = spots_of(((5, 5, 5), (30, 10, 2)))
+    half = spots_of(((6, 6, 4), (2, 2, 3)))
+    half = SolidSpots(half.points, half.triangles, np.full(len(half.triangles), 0.5))
+    area = spots_of(((10, 10, 6), (15, 5, 2)))
+    path = tmp_path / "bar.3mf"
+    assert write_print_file(path, bar, (0, 0, 1), "bar", OPTIONS["standard"], spots=SolidSpots.joined([solid, half]),
+                            areas=[InfillArea(area.points, area.triangles, 4, 0.4)]) == []
+    _, model, config = read_3mf(path)
+    # The spots, lightest first (where modifiers overlap, the last wins), then your own areas,
+    # which win over the spots.
+    names = [o.get("name") for o in model.findall("m:resources/m:object", NS)]
+    assert names == ["bar", "Solid spot 1 (50% infill)", "Solid spot 2", "Infill area 1 (4 walls, 40% infill)", "bar"]
+    parts = config.find("object").findall("part")
+    settings = [{m.get("key"): m.get("value") for m in p.findall("metadata")} for p in parts[1:]]
+    assert settings == [
+        {"name": "Solid spot 1 (50% infill)", "sparse_infill_density": "50%", "sparse_infill_pattern": "gyroid"},
+        {"name": "Solid spot 2", "sparse_infill_density": "100%", "sparse_infill_pattern": "zig-zag"},
+        {"name": "Infill area 1 (4 walls, 40% infill)", "wall_loops": "4", "sparse_infill_density": "40%",
+         "sparse_infill_pattern": "gyroid"}]
+    pieces = [mesh_of(o) for o in model.findall("m:resources/m:object", NS)[1:4]]
+    assert [solid_of(p, t, merge=False).volume() for p, t in pieces] == pytest.approx([144.0, 125.0, 600.0], rel=1e-6)
+
+
+def test_your_own_infill_area_is_the_part_near_its_faces(bracket):
+    hole = next(f.index for f in bracket.features if f.label == "Hole Ø6.5 mm")
+    points, triangles = area_shape(bracket, [hole], 3.0)
+    shape = solid_of(points, triangles, merge=False)
+    # A ring around the hole, 3 mm thick, through the part: inside it, and as big as that.
+    assert (shape ^ part_solid(bracket)).volume() == pytest.approx(shape.volume(), rel=1e-3)
+    assert 0.5 * np.pi * (6.25 ** 2 - 3.25 ** 2) * 5 < shape.volume() < 2 * np.pi * (6.25 ** 2 - 3.25 ** 2) * 10
+    assert area_shape(bracket, [hole], 3.0)[0] is points  # kept with the part
+    deeper = solid_of(*area_shape(bracket, [hole], 5.0), merge=False)
+    assert deeper.volume() > shape.volume()
+    # The setup's areas, with their walls and infill; none when it prints solid.
+    zone = Zone.area([hole])
+    zone.walls, zone.percent = 5, 60
+    setup = Setup(zones=[zone], infill="standard")
+    (area,) = infill_areas(bracket, setup)
+    assert (area.walls, area.density) == (5, 0.6) and area.volume == pytest.approx(
+        solid_of(*area_shape(bracket, [hole], zone.thickness), merge=False).volume())
+    assert infill_areas(bracket, Setup(zones=[zone])) == []
+    with pytest.raises(ShapeError):
+        area_shape(bracket, [], 3.0)
 
 
 def test_an_stl_leaves_the_solid_spots_out(tmp_path):

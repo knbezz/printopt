@@ -21,14 +21,19 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from .geometry import Part
+from .infill import infill_option
 from .overlays import ROLE_COLORS
 from .project import (
+    AREA_MM,
+    AREA_PERCENT,
+    AREA_WALLS,
     BOLT_DIRECTIONS,
     CONSTANT_LOAD_FACTOR,
     FORCE_DIRECTIONS,
@@ -66,6 +71,8 @@ ADD_BUTTONS = [
     ("Surfaces", [
         ("smooth", "Smooth", "Must come out smooth: no supports touch these faces, and they stay as they are."),
         ("keep_in", "Keep-in", "The optimizer can't remove material under these faces."),
+        ("infill", "Infill area", "Prints the part near these faces with its own walls and infill, when it's "
+                                  "printed with walls and infill: more where it needs it, or less where it doesn't."),
     ]),
 ]
 MUTED = "#8a8f98"
@@ -261,7 +268,7 @@ class SetupPanel(QWidget):
             loads.append(load)
             key = f"load:{len(loads) - 1}"
         else:
-            self.setup.zones.append(Zone(kind, features))
+            self.setup.zones.append(Zone.area(features) if kind == "infill" else Zone(kind, features))
             key = f"zone:{len(self.setup.zones) - 1}"
         self._refresh_list(select_key=key)
         self._edited()
@@ -471,6 +478,16 @@ class SetupPanel(QWidget):
             self.editor_box.setTitle(ZONE_KINDS[item.kind])
             if item.kind == "smooth":
                 form.addRow(self._note("No supports will touch these faces, and the optimizer leaves them as they are."))
+            elif item.kind == "infill":
+                form.addRow(self._note("The part within this far of these faces prints with its own walls and "
+                                       "infill. More walls than the rest of the part make it a walled island "
+                                       "inside it, as Bambu Studio prints it."))
+                form.addRow("Depth", self._spin(item, "thickness", *AREA_MM, 0.5, " mm"))
+                form.addRow("Walls", self._count(item, "walls", *AREA_WALLS, ""))
+                form.addRow("Infill", self._count(item, "percent", *AREA_PERCENT, "%"))
+                if infill_option(self.setup.infill).solid:
+                    form.addRow(self._note("It prints solid now, so this changes nothing until you pick walls and "
+                                           "infill on the Print tab.", WARNING))
             else:
                 form.addRow("Thickness", self._spin(item, "thickness", 0.4, 50, 0.2, " mm"))
         form.addRow("Faces", self._note(feature_list(item.features, self.part, limit=6)))
@@ -515,6 +532,14 @@ class SetupPanel(QWidget):
         spin.setSuffix(suffix)
         spin.setValue(getattr(obj, attr))
         spin.valueChanged.connect(lambda value: self._set(obj, attr, value))
+        return spin
+
+    def _count(self, obj, attr: str, low: int, high: int, suffix: str) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(low, high)
+        spin.setSuffix(suffix)
+        spin.setValue(getattr(obj, attr))
+        spin.valueChanged.connect(lambda value: self._set(obj, attr, int(value)))
         return spin
 
     def _choice(self, obj, attr: str, values: list[str], label) -> QComboBox:

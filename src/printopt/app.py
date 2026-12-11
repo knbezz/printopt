@@ -41,7 +41,7 @@ from .materials import PLA_BASIC
 from .optimize import OptimizationResult, optimize_signature, result_record
 from .optimize_panel import OptimizePanel, OptimizeThread, duration
 from .orientation import DirectionSearch, printing_measures, search_signature
-from .output import ShapeError, part_as_is, write_print_file
+from .output import ShapeError, infill_areas, part_as_is, write_print_file
 from .overlays import evened_colors, feature_colors, held_areas, roles_of, symbols
 from .project import FILE_SUFFIX, Setup, read_project, save_project, saved_optimization, setup_from_project
 from .samples import SAMPLES
@@ -67,11 +67,13 @@ def spot_label(shown) -> str:
     return f"{'Weakest spot' if shown.ok else 'Too weak here'}: {shown.peak_use:.0f}% used ({how})"
 
 
-def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots: int = 0) -> list[str]:
+def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots=(), areas: int = 0) -> list[str]:
     """What an exported file tells Bambu Studio: the walls and infill the strength check
-    assumes, with `spots` solid spots (modifiers set to 100% infill), and, with `smooth`
-    faces, support blockers on them (see output.write_3mf). An `stl` carries none of these,
-    so then they say what to set in Bambu Studio."""
+    assumes, with solid or denser spots (modifiers set to their infill: `spots` has each one's,
+    0 to 1), your own infill `areas` (modifiers with their own walls and infill) and, with
+    `smooth` faces, support blockers on them (see output.write_3mf). An `stl` carries none of
+    these, so then they say what to set in Bambu Studio."""
+    spots = list(spots)
     if stl:
         if option.solid:
             notes = ["An STL carries no print settings, so set the infill to 100% in Bambu Studio: the strength "
@@ -80,8 +82,11 @@ def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots: int = 0) 
             notes = [f"An STL carries no print settings, so in Bambu Studio set {option.walls} wall loops and "
                      f"{option.density:.0%} sparse infill with the gyroid pattern, keeping {TOP_LAYERS} top and "
                      f"{BOTTOM_LAYERS} bottom shell layers at {LAYER_HEIGHT:g} mm: the strength check assumes that."]
-        if spots:
-            notes.append("Nor the solid spots it needs to hold: export a 3MF to keep them.")
+        left_out = [("the solid spots" if all(s >= 1.0 for s in spots) else "the denser spots") + " it needs to hold"
+                    ] if spots else []
+        left_out += ["your own infill areas"] if areas else []
+        if left_out:
+            notes.append(f"Nor {' or '.join(left_out)}: export a 3MF to keep them.")
         if smooth:
             notes.append("Nor support blockers: if it needs supports, paint the smooth faces with Bambu Studio's "
                          "support blocker first.")
@@ -89,9 +94,17 @@ def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots: int = 0) 
     settings = ("100% infill" if option.solid else
                 f"{option.walls} wall loops, {option.density:.0%} gyroid infill, {TOP_LAYERS} top and {BOTTOM_LAYERS} "
                 f"bottom shell layers and {LAYER_HEIGHT:g} mm layers")
-    if spots:
-        settings += (", and a solid spot (a modifier set to 100% infill where it's loaded most)" if spots == 1 else
-                     f", and {spots} solid spots (modifiers set to 100% infill where it's loaded most)")
+    if spots and all(s >= 1.0 for s in spots):
+        settings += (", and a solid spot (a modifier set to 100% infill where it's loaded most)" if len(spots) == 1 else
+                     f", and {len(spots)} solid spots (modifiers set to 100% infill where it's loaded most)")
+    elif spots:
+        levels = " or ".join(f"{level:.0%}" for level in sorted(set(spots)))
+        settings += (f", and a denser spot (a modifier set to {levels} infill where it's loaded most)"
+                     if len(spots) == 1 else
+                     f", and {len(spots)} denser spots (modifiers set to {levels} infill where it's loaded most)")
+    if areas:
+        settings += (", and your own infill area (a modifier with its own walls and infill)" if areas == 1 else
+                     f", and your {areas} own infill areas (modifiers with their own walls and infill)")
     notes = [f"The part comes with {settings} set for Bambu Studio, as the strength check assumes. Open the file "
              "as a project: Bambu Studio says it loads only the geometry, but the part keeps them."]
     if smooth:
@@ -502,6 +515,14 @@ class MainWindow(QMainWindow):
             return True
         return super().eventFilter(watched, event)
 
+    def _infill_areas(self) -> list:
+        """Your own infill areas' shapes (output.infill_areas), to show: none if one can't be
+        made (Analyze says why)."""
+        try:
+            return infill_areas(self.part, self.setup)
+        except ShapeError:
+            return []
+
     def _analysis_showing(self) -> bool:
         return self.tabs.currentWidget() is self.analysis_tab
 
@@ -515,7 +536,10 @@ class MainWindow(QMainWindow):
         case = self.setup_panel.case_index
         layers = self._analysis_showing() and self.analysis_panel.layer_lines  # only where the print direction is set
         self.view.set_layer_lines(self.setup.print_up_vector() if layers else None)
-        self.view.set_spots(self.setup.spots() if self._analysis_showing() else None)  # where the infill is set
+        if self._analysis_showing():  # where the infill is set
+            self.view.set_spots(self.setup.spots(), self._infill_areas())
+        else:
+            self.view.set_spots(None)
         if self._optimize_showing():
             self._show_optimization()
             return
@@ -834,10 +858,11 @@ class MainWindow(QMainWindow):
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)  # meshing it finely takes a moment
         problem = None
-        infill, spots = infill_option(self.setup.infill), self.setup.spots()
+        infill, spots, areas = infill_option(self.setup.infill), self.setup.spots(), []
         try:
+            areas = infill_areas(self.part, self.setup)
             warnings = write_print_file(path, part_as_is(self.part), self.setup.print_up_vector(), self.part.name,
-                                        infill, self.setup.smooth_faces(self.part), spots)
+                                        infill, self.setup.smooth_faces(self.part), spots, areas)
         except (OSError, ShapeError) as exc:
             problem = str(exc)
         finally:
@@ -860,7 +885,7 @@ class MainWindow(QMainWindow):
                 notes.append(f"It holds {times(worst.holds)} at Fine but {times(worst.draft_holds)} at Draft, so its "
                              "weakest spot is too small for the voxels: the real number could be lower still.")
         self._report_export(self.analysis_panel, path, warnings, notes, infill,
-                            len(spots.pieces()) if spots is not None else 0)
+                            [piece.level for piece in spots.pieces()] if spots is not None else [], len(areas))
 
     def _print_path(self, path: str | Path | None, name: str) -> Path | None:
         """Where to export a file for printing: `path`, or else asks (suggesting `name`.3mf)."""
@@ -878,17 +903,17 @@ class MainWindow(QMainWindow):
         return path
 
     def _report_export(self, panel, path: Path, warnings: list[str], notes: list[str] = (),
-                       infill: InfillOption | None = None, spots: int = 0) -> None:
+                       infill: InfillOption | None = None, spots=(), areas: int = 0) -> None:
         """Tell what was exported on the tab that exported it, with any warnings and notes, and
         what the file tells Bambu Studio (the optimizer's shapes are printed solid), with
-        `spots` solid spots."""
+        spots (each one's infill) and your own infill areas (see slicer_notes)."""
         stl = path.suffix.lower() == ".stl"
         smooth = bool(self.setup.smooth_faces(self.part))
         if smooth and not stl and printing_measures(self.part, self.setup, self.setup.print_up_vector(),
                                                     bridge=0.0)[0]["smooth_out"]:
             warnings = [*warnings, "A smooth face overhangs printed this way, and the file blocks supports under "
                                    "it, so it may sag. Find best direction suggests ways it doesn't overhang."]
-        notes = [*notes, *slicer_notes(infill or infill_option(SOLID), stl, smooth, spots)]
+        notes = [*notes, *slicer_notes(infill or infill_option(SOLID), stl, smooth, spots, areas)]
         text = f"Exported {html.escape(path.name)}."
         text += "".join(f"<br><span style='color:{WARNING}'>{html.escape(w)}</span>" for w in warnings)
         text += "".join(f"<br><span style='color:{MUTED}'>{html.escape(n)}</span>" for n in notes)

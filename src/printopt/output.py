@@ -38,7 +38,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
 from .geometry import Part, print_mesh
-from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, SOLID, TOP_LAYERS, InfillOption, SolidSpots, infill_option
+from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, TOP_LAYERS, InfillArea, InfillOption, SolidSpots
 from .voxels import VoxelModel
 
 BAND = 3          # voxels: how far past the part's outside the shape is let out where it's solid there
@@ -52,6 +52,10 @@ PLATE = 256.0     # mm: the Bambu Lab P1S plate is 256 x 256, and it prints 256 
 SPINS = np.radians(np.arange(0.0, 90.0, 0.5))  # turns on the plate tried when a part doesn't fit straight
 MAX_ANCHORS = 256  # points used to tell which pieces a support holds
 SPOT_SIMPLIFY = 0.05  # mm: a solid spot's surface may move this much when it's redone with fewer triangles
+# An infill area's shape is drawn on a grid a quarter of its depth apart, within these (mm),
+# and with at most AREA_POINTS points.
+AREA_GRID = (0.25, 1.0)
+AREA_POINTS = 3_000_000
 
 
 class ShapeError(Exception):
@@ -238,12 +242,12 @@ def _share(share: float) -> str:
     return f"{share * 100:.0f}%" if share >= 0.01 else "under 1%"
 
 
-def spot_blobs(model: VoxelModel, core: np.ndarray, margin: float, part_shape=None) -> SolidSpots:
-    """Solid spots (infill.SolidSpots): smooth blobs reaching `margin` mm out from the voxels
-    marked in `core` (one value per voxel of `model`), where the distance to the nearest of
-    their centres is `margin`, so they're round all over. Blobs closer than twice `margin`
-    merge. With `part_shape` (part_solid(part)) they're trimmed with the part, so they're only
-    where they make a difference, inside it."""
+def spot_blobs(model: VoxelModel, core: np.ndarray, margin: float, part_shape=None, density: float = 1.0) -> SolidSpots:
+    """Solid spots (infill.SolidSpots) printing with infill `density`: smooth blobs reaching
+    `margin` mm out from the voxels marked in `core` (one value per voxel of `model`), where
+    the distance to the nearest of their centres is `margin`, so they're round all over. Blobs
+    closer than twice `margin` merge. With `part_shape` (part_solid(part)) they're trimmed with
+    the part, so they're only where they make a difference, inside it."""
     core = np.asarray(core, dtype=bool)
     if not core.any():
         raise ShapeError("There are no voxels to make solid spots around.")
@@ -264,7 +268,60 @@ def spot_blobs(model: VoxelModel, core: np.ndarray, margin: float, part_shape=No
     triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
     if not len(triangles):
         raise ShapeError("The solid spots came out empty.")
-    return SolidSpots(np.asarray(mesh.vert_properties)[:, :3].copy(), triangles)
+    return SolidSpots(np.asarray(mesh.vert_properties)[:, :3].copy(), triangles,
+                      None if density >= 1.0 else np.full(len(triangles), float(density)))
+
+
+def area_shape(part: Part, features, depth: float) -> tuple[np.ndarray, np.ndarray]:
+    """The part within `depth` mm of these features' faces, as a closed mesh (points,
+    triangles) in the part's own position: an infill area's shape (project.Zone "infill").
+    Its surface is where the distance to the faces is `depth`, drawn like spot_blobs, and it's
+    trimmed with the part, so where it meets the part's faces it's on them exactly. Kept with
+    the part, since it's asked for again each time the part is analyzed or exported."""
+    key = (tuple(sorted(int(f) for f in features)), round(float(depth), 4))
+    kept = part.__dict__.setdefault("_area_shapes", {})
+    if key in kept:
+        return kept[key]
+    from .analysis import surface_samples  # here: the analysis loads this module only when it needs to
+
+    step = float(np.clip(depth / 4.0, *AREA_GRID))
+    samples = surface_samples(part, key[0], step / 2.0).points
+    if not len(samples):
+        raise ShapeError("Its faces aren't on the part any more.")
+    reach = depth + 2.0 * step  # room for the surface to close
+    low, high = samples.min(axis=0) - reach, samples.max(axis=0) + reach
+    step = max(step, float(np.prod(high - low) / AREA_POINTS) ** (1.0 / 3.0))
+    dims = np.ceil((high - low) / step).astype(np.int64) + 1
+    axes = [low[i] + step * np.arange(dims[i]) for i in range(3)]
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3, order="F")
+    distance, _ = cKDTree(samples).query(grid, distance_upper_bound=reach)
+    image = pv.ImageData(dimensions=tuple(int(d) for d in dims), spacing=(step,) * 3, origin=low)
+    image.point_data["d"] = np.where(np.isfinite(distance), distance, reach)
+    surface = image.contour([depth], scalars="d", method="flying_edges")
+    if not surface.n_cells:
+        raise ShapeError("It came out empty.")
+    near = solid_of(np.asarray(surface.points), surface.faces.reshape(-1, 4)[:, 1:], merge=False)
+    shape = near.simplify(SPOT_SIMPLIFY) ^ part_solid(part)
+    mesh = shape.to_mesh64()
+    triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
+    if not len(triangles):
+        raise ShapeError("It came out empty.")
+    kept[key] = np.asarray(mesh.vert_properties)[:, :3].copy(), triangles
+    return kept[key]
+
+
+def infill_areas(part: Part, setup) -> list[InfillArea]:
+    """The setup's infill areas (project.Setup.infill_areas) as shapes with their walls and
+    infill, for the analysis and the 3MF. Raises ShapeError, saying which, if one can't be made."""
+    areas = []
+    for zone in setup.infill_areas():
+        try:
+            points, triangles = area_shape(part, zone.features, zone.thickness)
+        except ShapeError as exc:
+            names = ", ".join(part.features[i].label for i in zone.features if 0 <= i < len(part.features))
+            raise ShapeError(f"The infill area on {names} couldn't be made: {exc}") from exc
+        areas.append(InfillArea(points, triangles, zone.walls, zone.percent / 100.0))
+    return areas
 
 
 # ---------------------------------------------------------------- checking it
@@ -421,15 +478,16 @@ def fits_plate(points: np.ndarray) -> bool:
 
 
 def write_print_file(path: str | Path, shape: FinishedShape, up, name: str, infill: InfillOption | None = None,
-                     no_supports=(), spots: SolidSpots | None = None) -> list[str]:
+                     no_supports=(), spots: SolidSpots | None = None, areas=()) -> list[str]:
     """Write the shape for the slicer: 3MF, or binary STL if `path` ends in .stl. It's turned
     to the print direction `up`, flat on the bed and in the middle of the plate. Returns
     warnings for the user (it's still written).
 
     A 3MF also carries the walls and infill to print it with, `infill`, as Bambu Studio's
     settings for the part (see bambu_settings), support blockers painted on the CAD faces in
-    `no_supports` (indices into Part.faces), and the solid `spots` as modifiers set to 100%
-    infill, placed with the part. An STL can carry none of these."""
+    `no_supports` (indices into Part.faces), the solid `spots` as modifiers set to their
+    infill, and your own infill `areas` (infill.InfillArea) as modifiers set to their walls
+    and infill, placed with the part (see modifier_settings). An STL can carry none of these."""
     path = Path(path)
     points, turn, shift = _placement(shape.points, up)
     warnings = []
@@ -443,7 +501,10 @@ def write_print_file(path: str | Path, shape: FinishedShape, up, name: str, infi
     else:
         no_supports = list(no_supports)
         blocked = np.isin(shape.faces, no_supports) if no_supports and shape.faces is not None else None
-        modifiers = [(spot @ turn.T + shift, triangles) for spot, triangles in spots.pieces()] if spots else []
+        modifiers = [(piece.points @ turn.T + shift, piece.triangles, *modifier_settings(n, piece.level))
+                     for n, piece in enumerate(spots.pieces() if spots else [], start=1)]
+        modifiers += [(area.points @ turn.T + shift, area.triangles, *modifier_settings(n, area.density, area.walls))
+                      for n, area in enumerate(areas, start=1)]
         write_3mf(temporary, points, shape.triangles, name, None if infill is None else bambu_settings(infill), blocked,
                   modifiers)
     os.replace(temporary, path)  # all or nothing: a failed write leaves no broken file behind
@@ -467,6 +528,18 @@ def bambu_settings(option: InfillOption) -> dict[str, str]:
     }
 
 
+def modifier_settings(n: int, density: float, walls: int | None = None) -> tuple[str, dict[str, str]]:
+    """The name and Bambu Studio's settings of a modifier: solid spot `n` (see SPOT_NAME), or
+    with `walls`, your own infill area `n`. Its infill is gyroid like the part's, or at 100%
+    the pattern Bambu Studio takes for solid (see bambu_settings), given either way: where
+    modifiers overlap, the one listed last wins, but only for the settings it gives."""
+    percent = f"{round(density * 100):d}%"
+    settings = {"sparse_infill_density": percent, "sparse_infill_pattern": "zig-zag" if density >= 1.0 else "gyroid"}
+    if walls is not None:
+        return f"{AREA_NAME} {n} ({walls} walls, {percent} infill)", {"wall_loops": str(walls), **settings}
+    return (f"{SPOT_NAME} {n}" if density >= 1.0 else f"{SPOT_NAME} {n} ({percent} infill)"), settings
+
+
 _CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -483,7 +556,8 @@ _RELATIONSHIPS = """<?xml version="1.0" encoding="UTF-8"?>
 CORE_NAMESPACE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 MODEL_SETTINGS = "Metadata/model_settings.config"  # Bambu Studio's settings for each object and part
 SUPPORT_BLOCKER = "8"  # Bambu Studio's paint code for a whole triangle (not split) in state 2, the support blocker
-SPOT_NAME = "Solid spot"  # the modifiers are "Solid spot 1", "Solid spot 2" and so on
+SPOT_NAME = "Solid spot"  # the modifiers are "Solid spot 1", "Solid spot 2 (50% infill)" and so on
+AREA_NAME = "Infill area"  # your own: "Infill area 1 (4 walls, 40% infill)"
 
 
 def write_3mf(path: str | Path, points: np.ndarray, triangles: np.ndarray, name: str,
@@ -497,11 +571,11 @@ def write_3mf(path: str | Path, points: np.ndarray, triangles: np.ndarray, name:
       the part in its object list and win over the process preset, for this part only.
     - The `blocked` triangles (a mask) are painted with the support blocker (the triangle's
       paint_supports attribute, as Bambu Studio's support painting saves it).
-    - `modifiers`, closed meshes as (points, triangles) placed like `points`, become modifier
-      parts of the object set to 100% infill: the infill inside them prints solid. The object
-      is then made of components, the part and each modifier a mesh object of its own, and
-      the modifiers are of type "other", as Bambu Studio saves them, so a program that
-      doesn't know Bambu Studio's extras doesn't print them.
+    - `modifiers`, closed meshes as (points, triangles, name, settings) placed like `points`,
+      become modifier parts of the object with those settings (see modifier_settings), in
+      that order. The object is then made of components, the part and each modifier a mesh
+      object of its own, and the modifiers are of type "other", as Bambu Studio saves them,
+      so a program that doesn't know Bambu Studio's extras doesn't print them.
 
     The file says it's made by printopt, not Bambu Studio, and carries no print presets, so
     the user's own printer, filament and process presets stay as they are. Bambu Studio
@@ -514,8 +588,8 @@ def write_3mf(path: str | Path, points: np.ndarray, triangles: np.ndarray, name:
                + _mesh_xml(points, triangles, blocked) + '  </object>\n')
     top = 1  # the object the build prints
     if modifiers:
-        for i, (spot, spot_triangles) in enumerate(modifiers, start=1):
-            objects += (f'  <object id="{i + 1}" type="other" name={quoteattr(f"{SPOT_NAME} {i}")}>\n'
+        for i, (spot, spot_triangles, spot_name, _settings) in enumerate(modifiers, start=1):
+            objects += (f'  <object id="{i + 1}" type="other" name={quoteattr(spot_name)}>\n'
                         + _mesh_xml(spot, spot_triangles) + '  </object>\n')
         top = len(modifiers) + 2
         objects += (f'  <object id="{top}" type="model" name={quoteattr(name)}>\n   <components>\n'
@@ -539,7 +613,8 @@ def write_3mf(path: str | Path, points: np.ndarray, triangles: np.ndarray, name:
         archive.writestr("_rels/.rels", _RELATIONSHIPS)
         archive.writestr("3D/3dmodel.model", model)
         if settings or modifiers:
-            archive.writestr(MODEL_SETTINGS, _model_settings(name, settings or {}, top, len(modifiers)))
+            archive.writestr(MODEL_SETTINGS, _model_settings(name, settings or {}, top,
+                                                             [(m[2], m[3]) for m in modifiers]))
 
 
 def _mesh_xml(points: np.ndarray, triangles: np.ndarray, blocked: np.ndarray | None = None) -> str:
@@ -558,18 +633,17 @@ def _mesh_xml(points: np.ndarray, triangles: np.ndarray, blocked: np.ndarray | N
             '   </mesh>\n')
 
 
-def _model_settings(name: str, settings: dict[str, str], top: int = 1, spots: int = 0) -> str:
+def _model_settings(name: str, settings: dict[str, str], top: int = 1, modifiers=()) -> str:
     """Bambu Studio's model_settings.config for the one object (`top`, as in 3dmodel.model),
     with `settings` on the object. Its parts are the mesh objects: 1 is the part, and the
-    next `spots` are modifiers set to 100% infill (see bambu_settings)."""
+    next are the `modifiers`, each (name, settings)."""
     def metadata(values: dict[str, str], indent: str) -> str:
         return "".join(f'{indent}<metadata key={quoteattr(key)} value={quoteattr(value)}/>\n'
                        for key, value in values.items())
 
-    solid = bambu_settings(infill_option(SOLID))
     parts = "".join(f'    <part id="{i + 1}" subtype="modifier_part">\n'
-                    + metadata({"name": f"{SPOT_NAME} {i}", **solid}, "      ") + '    </part>\n'
-                    for i in range(1, spots + 1))
+                    + metadata({"name": part_name, **part_settings}, "      ") + '    </part>\n'
+                    for i, (part_name, part_settings) in enumerate(modifiers, start=1))
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<config>\n'
