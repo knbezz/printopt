@@ -1,6 +1,11 @@
 """The 3D view: shows the part, highlights the feature under the mouse and selects on click.
 It also draws the stress results as a color map, with the print bed under the part and lines
-where the layers meet."""
+where the layers meet.
+
+Moving around works as in Fusion (navigation.py): middle-drag pans, Shift+middle-drag
+orbits upright around the point grabbed, Ctrl+Shift+middle-drag and the scroll wheel zoom
+toward the cursor, and a middle double-click fits the part. The ViewCube in the top-right
+corner (viewcube.py) turns to a view when clicked and orbits when dragged."""
 
 from __future__ import annotations
 
@@ -8,18 +13,25 @@ import os
 
 os.environ.setdefault("QT_API", "pyside6")  # make pyvistaqt use the same Qt as the app
 
+import math
+import time
+
 import numpy as np
 import pyvista as pv
 from matplotlib.colors import LinearSegmentedColormap
 from pyvistaqt import QtInteractor
-from PySide6.QtCore import QTimer, Signal
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QActionGroup, QCursor
+from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 from scipy.spatial import cKDTree
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleUser
 from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkMapper, vtkRenderer
 
+from . import navigation as nav
 from .geometry import Part
 from .infill import SolidSpots
 from .overlays import layer_lines, layer_note, layer_spacing
+from .viewcube import Hit, ViewCube
 
 BASE = np.array([206, 211, 221], dtype=np.uint8)
 HOVER = np.array([255, 190, 80], dtype=np.uint8)
@@ -51,14 +63,11 @@ LIGHT_SURFACE = 0.3
 LINE_OPACITY = 0.45
 LAYER_LINE_WIDTH = 1.0
 
-# Camera directions (from the part toward the camera) and the screen's up, for each model up axis.
-# Front is -Y with Z up and +Z with Y up, as in Fusion.
-VIEWS = {
-    "+Z": {"iso": ((1, -1, 1), (0, 0, 1)), "top": ((0, 0, 1), (0, 1, 0)),
-           "front": ((0, -1, 0), (0, 0, 1)), "right": ((1, 0, 0), (0, 0, 1))},
-    "+Y": {"iso": ((1, 1, 1), (0, 1, 0)), "top": ((0, 1, 0), (0, 0, -1)),
-           "front": ((0, 0, 1), (0, 1, 0)), "right": ((1, 0, 0), (0, 1, 0))},
-}
+# The window's layers: the view, the solid spots over it (set_spots), the ViewCube over all.
+SPOTS_LAYER, CUBE_LAYER = 1, 2
+ANIMATION_MS = 280      # turning to a view (the ViewCube, the View menu, fitting)
+PIVOT_COLOR = "#22a35a"  # the dot orbiting turns around, as in Fusion
+FARTHEST = 20.0         # zooming out stops this many times the part's size away
 
 
 def map_colors(values, held=None) -> np.ndarray:
@@ -97,6 +106,12 @@ class PartView(QWidget):
         self.plotter.set_background("#f5f6f8", top="#d9dee7")
         self.plotter.add_axes()
         vtkMapper.SetResolveCoincidentTopologyToPolygonOffset()  # draw edges on top of faces
+        # The camera is moved here, as in Fusion (see the mouse section), not by VTK's own style.
+        self.plotter.iren.style = vtkInteractorStyleUser()
+        window = self.plotter.render_window
+        window.SetNumberOfLayers(CUBE_LAYER + 1)
+        self.cube = ViewCube(window, self.plotter.renderer, CUBE_LAYER)
+        window.AddObserver("StartEvent", lambda *_: self.cube.sync(self.plotter.devicePixelRatioF()))
 
         self.part: Part | None = None
         self.selected: list[int] = []
@@ -127,6 +142,16 @@ class PartView(QWidget):
 
         self._press_pos = None
         self._buttons_down = 0
+        self._drag = None             # a middle-drag under way: what it does and where it started
+        self._cube_press = None       # a left press on the ViewCube: where, and on what
+        self._cube_last = None
+        self._cube_dragged = False
+        self._point_picker = vtkCellPicker()  # the point on whatever's shown under the mouse
+        self._point_picker.SetTolerance(0.0005)
+        self._animation = None        # (from, to, when it started) while turning to a view
+        self._animation_timer = QTimer(self)
+        self._animation_timer.setInterval(15)
+        self._animation_timer.timeout.connect(self._animate)
         self._hover_pos = None
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
@@ -138,15 +163,15 @@ class PartView(QWidget):
         for event, handler in (
             ("LeftButtonPressEvent", self._on_left_press),
             ("LeftButtonReleaseEvent", self._on_left_release),
-            ("MiddleButtonPressEvent", self._on_other_press),
-            ("MiddleButtonReleaseEvent", self._on_other_release),
-            ("RightButtonPressEvent", self._on_other_press),
-            ("RightButtonReleaseEvent", self._on_other_release),
+            ("MiddleButtonPressEvent", self._on_middle_press),
+            ("MiddleButtonReleaseEvent", self._on_middle_release),
+            ("RightButtonPressEvent", self._on_right_press),
+            ("RightButtonReleaseEvent", self._on_right_release),
+            ("MouseWheelForwardEvent", self._on_wheel),
+            ("MouseWheelBackwardEvent", self._on_wheel),
             ("MouseMoveEvent", self._on_move),
             ("LeaveEvent", self._on_leave),
         ):
-            # Observers on the interactor (not the camera style) run before the style,
-            # so rotating, panning and zooming keep working.
             iren.AddObserver(event, handler, 10.0)
 
     # ------------------------------------------------------------ showing a part
@@ -190,7 +215,7 @@ class PartView(QWidget):
         self.selected, self.hover = [], -1
         self._feature_colors = None
         self.set_symbols([])
-        self.view_iso()
+        self._set_view("iso", animate=False)
 
     def _part_surface(self) -> pv.PolyData:
         mesh = self.part.mesh
@@ -425,13 +450,10 @@ class PartView(QWidget):
         if renderer is None:
             if spots is None:
                 return
-            window = self.plotter.render_window
-            layer = window.GetNumberOfLayers()
-            window.SetNumberOfLayers(layer + 1)
             renderer = self._spots_renderer = vtkRenderer()
-            renderer.SetLayer(layer)  # over the rest, which it keeps (only its own depth starts over)
+            renderer.SetLayer(SPOTS_LAYER)  # over the rest, which it keeps (only its own depth starts over)
             renderer.SetInteractive(False)  # the mouse works the main view
-            window.AddRenderer(renderer)
+            self.plotter.render_window.AddRenderer(renderer)
         renderer.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
         renderer.RemoveAllViewProps()
         if spots is not None:
@@ -518,8 +540,11 @@ class PartView(QWidget):
     def set_up_axis(self, up_axis: str) -> None:
         if up_axis != self.up_axis:
             self.up_axis = up_axis
+            self.cube.set_up_axis(up_axis)
             if self.part is not None:
                 self.view_iso()
+            else:
+                self.plotter.render()
 
     # ------------------------------------------------------------ selection
 
@@ -587,28 +612,144 @@ class PartView(QWidget):
 
     def _on_left_press(self, obj, _event):
         self._buttons_down += 1
-        self._press_pos = obj.GetEventPosition()
+        pos = obj.GetEventPosition()
+        if self.cube.contains(*pos):
+            self._cube_press, self._cube_last, self._cube_dragged = (pos, self.cube.hit(*pos)), pos, False
+            return
+        self._press_pos = pos
 
     def _on_left_release(self, obj, _event):
         self._buttons_down = max(0, self._buttons_down - 1)
+        if self._cube_press is not None:
+            hit = self._cube_press[1]
+            self._cube_press = None
+            if not self._cube_dragged and hit is not None and hit == self.cube.hit(*obj.GetEventPosition()):
+                self.cube_clicked(hit)
+            return
         if self._press_pos is None:
             return
         (x0, y0), (x, y) = self._press_pos, obj.GetEventPosition()
         self._press_pos = None
         if abs(x - x0) > CLICK_SLOP or abs(y - y0) > CLICK_SLOP or self.showing_design:
-            return  # a drag to rotate, not a click; or an optimized shape, which has no faces to pick
+            return  # a drag, not a click; or an optimized shape, which has no faces to pick
         self.click_feature(self.feature_at(x, y), add=bool(obj.GetControlKey()))
 
-    def _on_other_press(self, _obj, _event):
+    def _on_middle_press(self, obj, _event):
+        self._buttons_down += 1
+        self._stop_animation()
+        if obj.GetRepeatCount():  # a double click fits the part, as in Fusion
+            self._drag = None
+            self.fit()
+            return
+        self._drag = {"mode": None, "last": obj.GetEventPosition()}
+        self._hover_pos = None
+        self._hover_timer.stop()
+        self.cube.set_hover(None)
+        self._set_hover(-1)  # nothing lights up while the view moves
+        self._drag_mode(obj)
+
+    def _on_middle_release(self, _obj, _event):
+        self._buttons_down = max(0, self._buttons_down - 1)
+        if self._drag is not None:
+            self._drag = None
+            self.plotter.remove_actor("pivot", render=False)
+            self.plotter.render()
+
+    def _on_right_press(self, _obj, _event):
         self._buttons_down += 1
 
-    def _on_other_release(self, _obj, _event):
+    def _on_right_release(self, obj, _event):
         self._buttons_down = max(0, self._buttons_down - 1)
+        if self.cube.contains(*obj.GetEventPosition()):
+            self._cube_menu()
+
+    def _drag_mode(self, obj) -> None:
+        """What a middle-drag does, as in Fusion: pan; with Shift orbit; with Ctrl+Shift zoom.
+        Pressing or letting go of a key mid-drag switches, from where the mouse is then."""
+        shift, ctrl = bool(obj.GetShiftKey()), bool(obj.GetControlKey())
+        mode = "zoom" if shift and ctrl else "orbit" if shift else "pan"
+        drag = self._drag
+        if mode == drag["mode"]:
+            return
+        drag["mode"] = mode
+        point = self._point_under(*drag["last"])
+        if mode == "orbit":
+            drag["pivot"] = point if point is not None else self._center()
+            self.plotter.add_mesh(pv.PolyData(drag["pivot"][None, :]), color=PIVOT_COLOR, point_size=9,
+                                  render_points_as_spheres=True, lighting=False, pickable=False, name="pivot",
+                                  reset_camera=False, render=False)
+        else:
+            self.plotter.remove_actor("pivot", render=False)
+            drag["anchor"] = point if point is not None else self._camera().focal
+            drag["depth"] = self._display_depth(drag["anchor"])
+        self.plotter.render()
+
+    def _on_wheel(self, obj, event):
+        """Zoom toward the point under the cursor, one step a notch."""
+        self._stop_animation()
+        x, y = obj.GetEventPosition()
+        cam = self._camera()
+        anchor = self._point_under(x, y)
+        if anchor is None:
+            anchor = self._world_at(x, y, self._display_depth(cam.focal))
+        factor = nav.ZOOM_STEP if event == "MouseWheelForwardEvent" else 1.0 / nav.ZOOM_STEP
+        self._apply_camera(self._zoomed(cam, anchor, factor))
+
+    def _zoomed(self, cam: nav.Camera, anchor, factor: float) -> nav.Camera:
+        farthest = None
+        if self.part is not None:
+            farthest = FARTHEST * float(np.linalg.norm(self.part.bbox_max - self.part.bbox_min))
+        return nav.zoom(cam, anchor, factor, parallel=self._orthographic(), farthest=farthest)
 
     def _on_move(self, obj, _event):
-        if self._buttons_down or self._surface is None:
+        x, y = obj.GetEventPosition()
+        ratio = self.plotter.devicePixelRatioF()
+        if self._cube_press is not None:  # dragging the ViewCube orbits around the part's middle
+            x0, y0 = self._cube_press[0]
+            if not self._cube_dragged and (abs(x - x0) > CLICK_SLOP or abs(y - y0) > CLICK_SLOP):
+                self._cube_dragged = True
+                self._stop_animation()
+                self.cube.set_hover(None)
+            if self._cube_dragged:
+                lx, ly = self._cube_last
+                self._apply_camera(nav.orbit(self._camera(), self._center(), self.up_axis,
+                                             (x - lx) / ratio, (y - ly) / ratio))
+            self._cube_last = (x, y)
             return
-        self._hover_pos = obj.GetEventPosition()
+        if self._drag is not None:
+            self._drag_mode(obj)
+            drag = self._drag
+            lx, ly = drag["last"]
+            drag["last"] = (x, y)
+            cam = self._camera()
+            if drag["mode"] == "orbit":
+                cam = nav.orbit(cam, drag["pivot"], self.up_axis, (x - lx) / ratio, (y - ly) / ratio)
+            elif drag["mode"] == "zoom":
+                cam = self._zoomed(cam, drag["anchor"], 2.0 ** (-(y - ly) / ratio / nav.ZOOM_DRAG_PX))
+            else:  # pan: the point grabbed stays under the mouse
+                depth = drag["depth"]
+                cam = cam.moved(self._world_at(lx, ly, depth) - self._world_at(x, y, depth))
+            self._apply_camera(cam)
+            return
+        if self._buttons_down:
+            return  # a left drag does nothing: a click selects
+        if self.cube.contains(x, y):  # the ViewCube lights up what a click would do
+            self._hover_pos = None
+            hit = self.cube.hit(x, y)
+            changed = self.cube.set_hover(hit)
+            self.plotter.setCursor(Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.ArrowCursor)
+            if self.hover >= 0:
+                self._set_hover(-1)  # renders
+            elif changed:
+                self.plotter.render()
+            return
+        if self.cube.hover is not None:
+            self.cube.set_hover(None)
+            self.plotter.setCursor(Qt.CursorShape.ArrowCursor)
+            self.plotter.render()
+        if self._surface is None:
+            return
+        self._hover_pos = (x, y)
         if not self._hover_timer.isActive():
             self._hover_timer.start()
 
@@ -626,6 +767,9 @@ class PartView(QWidget):
 
     def _on_leave(self, _obj, _event):
         self._hover_pos = None
+        if self.cube.set_hover(None):
+            self.plotter.setCursor(Qt.CursorShape.ArrowCursor)
+            self.plotter.render()
         self._set_hover(-1)
         if self._design is not None:
             self.designHovered.emit(-1.0)
@@ -638,20 +782,153 @@ class PartView(QWidget):
             pass
         self.plotter.iren.interactor.RemoveObservers("CharEvent")
 
+    # ------------------------------------------------------------ the ViewCube
+
+    def cube_clicked(self, hit: Hit) -> None:
+        """Do what a click on the ViewCube does: turn to look from a face, edge or corner, go
+        home, step to the next face over, or turn the view a quarter on the screen."""
+        cam = self._camera()
+        if hit.kind == "home":
+            self.view_iso()
+        elif hit.kind == "region":
+            self._turn_to(*nav.region_view(hit.region, self.up_axis))
+        elif hit.kind == "step":
+            self._turn_to(*nav.step(cam, hit.name))
+        elif hit.kind == "roll":
+            _back, up = nav.roll(cam, hit.name == "clockwise")
+            self._animate_to(nav.Camera(cam.position, cam.focal, up, cam.parallel_scale))
+
+    def _cube_menu(self) -> None:
+        """The ViewCube's right-click menu, as in Fusion: home, fit, and how it's drawn."""
+        menu = QMenu(self)
+        menu.addAction("Home", self.view_iso)
+        menu.addAction("Fit all", self.fit)
+        menu.addSeparator()
+        group = QActionGroup(menu)
+        for text, orthographic in (("Perspective", False), ("Orthographic", True)):
+            action = menu.addAction(text, lambda on=orthographic: self.set_orthographic(on))
+            action.setCheckable(True)
+            action.setChecked(self._orthographic() == orthographic)
+            group.addAction(action)
+        menu.exec(QCursor.pos())
+
     # ------------------------------------------------------------ camera
 
-    def fit(self):
-        self.plotter.reset_camera()
+    def _camera(self) -> nav.Camera:
+        c = self.plotter.renderer.GetActiveCamera()
+        return nav.camera(c.GetPosition(), c.GetFocalPoint(), c.GetViewUp(), c.GetParallelScale())
+
+    def _apply_camera(self, cam: nav.Camera, render: bool = True) -> None:
+        c = self.plotter.renderer.GetActiveCamera()
+        c.SetFocalPoint(*cam.focal)
+        c.SetPosition(*cam.position)
+        c.SetViewUp(*cam.up)
+        c.SetParallelScale(cam.parallel_scale)
+        c.OrthogonalizeViewUp()
+        self.plotter.renderer.ResetCameraClippingRange()
+        if render:
+            self.plotter.render()
+
+    def _orthographic(self) -> bool:
+        return bool(self.plotter.renderer.GetActiveCamera().GetParallelProjection())
+
+    def set_orthographic(self, on: bool) -> None:
+        """Draw in perspective (as Fusion does by default) or orthographic, keeping the part
+        about the same size on screen."""
+        c = self.plotter.renderer.GetActiveCamera()
+        if self._orthographic() == on:
+            return
+        self._stop_animation()
+        cam = self._camera()
+        half = math.tan(math.radians(c.GetViewAngle() / 2.0))
+        if on:
+            c.SetParallelScale(cam.distance * half)
+        else:
+            c.SetPosition(*(cam.focal - cam.direction * (c.GetParallelScale() / half)))
+        c.SetParallelProjection(on)
+        self.plotter.renderer.ResetCameraClippingRange()
         self.plotter.render()
 
-    def _set_view(self, name: str):
-        direction, up = VIEWS[self.up_axis][name]
+    def _center(self) -> np.ndarray:
         if self.part is not None:
-            focus = (self.part.bbox_min + self.part.bbox_max) / 2
+            return (np.asarray(self.part.bbox_min, dtype=float) + np.asarray(self.part.bbox_max, dtype=float)) / 2
+        return self._camera().focal
+
+    def _point_under(self, x: float, y: float) -> np.ndarray | None:
+        """The point on whatever's shown (the part, the results, an optimized shape) under the
+        window's pixel (x, y), or None over empty space."""
+        picker = self._point_picker
+        if picker.Pick(x, y, 0.0, self.plotter.renderer) and picker.GetCellId() >= 0:
+            return np.array(picker.GetPickPosition())
+        return None
+
+    def _display_depth(self, point) -> float:
+        renderer = self.plotter.renderer
+        renderer.SetWorldPoint(*point, 1.0)
+        renderer.WorldToDisplay()
+        return renderer.GetDisplayPoint()[2]
+
+    def _world_at(self, x: float, y: float, depth: float) -> np.ndarray:
+        renderer = self.plotter.renderer
+        renderer.SetDisplayPoint(x, y, depth)
+        renderer.DisplayToWorld()
+        w = renderer.GetWorldPoint()
+        return np.array(w[:3]) / w[3]
+
+    def _fitted(self, direction, up) -> nav.Camera:
+        """The camera looking from `direction` (from the part toward the camera) with `up` up,
+        fitting everything shown in the window. The camera itself doesn't move."""
+        c = self.plotter.renderer.GetActiveCamera()
+        saved = self._camera()
+        focus = self._center()
+        c.SetFocalPoint(*focus)
+        c.SetPosition(*(focus + np.asarray(direction, dtype=float)))
+        c.SetViewUp(*up)
+        self.plotter.renderer.ResetCamera()
+        fitted = self._camera()
+        self._apply_camera(saved, render=False)
+        return fitted
+
+    def _turn_to(self, direction, up) -> None:
+        self._animate_to(self._fitted(direction, up))
+
+    def _animate_to(self, target: nav.Camera) -> None:
+        """Turn to `target` smoothly, as the ViewCube does in Fusion."""
+        self._stop_animation()
+        if not self.isVisible():
+            self._apply_camera(target)
+            return
+        self._animation = (self._camera(), target, time.monotonic())
+        self._animation_timer.start()
+
+    def _animate(self) -> None:
+        if self._animation is None:
+            self._animation_timer.stop()
+            return
+        start, target, began = self._animation
+        t = (time.monotonic() - began) * 1000.0 / ANIMATION_MS
+        if t >= 1.0:
+            self._stop_animation()
+            self._apply_camera(target)
         else:
-            focus = np.zeros(3)
-        self.plotter.camera_position = [tuple(focus + np.asarray(direction, dtype=float)), tuple(focus), up]
-        self.fit()
+            self._apply_camera(nav.blend(start, target, nav.ease(t)))
+
+    def _stop_animation(self) -> None:
+        self._animation = None
+        self._animation_timer.stop()
+
+    def fit(self):
+        """Fit everything shown in the window, looking from the same side."""
+        cam = self._camera()
+        self._animate_to(self._fitted(-cam.direction, cam.up))
+
+    def _set_view(self, name: str, animate: bool = True):
+        target = self._fitted(*nav.standard_view(name, self.up_axis))
+        if animate:
+            self._animate_to(target)
+        else:
+            self._stop_animation()
+            self._apply_camera(target)
 
     def view_iso(self):
         self._set_view("iso")

@@ -45,7 +45,8 @@ Or open the sample project, which has supports, loads and two load cases set up:
 
 - **Open a part:** File → Open part or project (Ctrl+O), or drop a `.step` file on the window. In Fusion, export with File → Export → STEP.
 - **Select:** click a face. Ctrl+click adds more or removes one. Click empty space to clear. A hole is selected as a whole, even when it's made of several CAD faces.
-- **Move around:** drag to rotate, Shift+drag or middle-drag to pan, scroll to zoom.
+- **Move around** (as in Fusion): middle-drag to pan, Shift+middle-drag to orbit around the point you grab (up stays up), scroll to zoom toward the cursor, Ctrl+Shift+middle-drag to zoom, double-click the middle button to fit.
+- **ViewCube** (top right): click a face, edge or corner to look from there, drag it to orbit, the house goes home. Looking straight at a face, the triangles step to the next face and the curved arrows turn the view. Right-click it for perspective or orthographic.
 - **Views:** F fits the part, 1 isometric, 2 top, 3 front, 4 right.
 
 ### Setting up a part

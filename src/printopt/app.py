@@ -182,7 +182,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tabs, 1)
 
         hint = QLabel("Click a face to select it. Ctrl+click adds more. Click empty space to clear. "
-                      "Drag to rotate, Shift+drag or middle-drag to pan, scroll to zoom.")
+                      "As in Fusion: middle-drag to pan, Shift+middle-drag to orbit, scroll to zoom, "
+                      "and the cube in the corner turns to a view.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #8a8f98;")  # readable on both light and dark themes
         layout.addWidget(hint)
