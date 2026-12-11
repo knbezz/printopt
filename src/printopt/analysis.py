@@ -33,7 +33,6 @@ from .geometry import Feature, Part
 from .infill import (
     OPTIONS,
     SOLID,
-    SPOT_LEVELS,
     InfillOption,
     PrintPlan,
     SolidSpots,
@@ -41,6 +40,7 @@ from .infill import (
     infill_option,
     plan_prints,
     same_option,
+    spot_levels,
 )
 from .materials import PLA_BASIC, Material
 from .project import LoadCase, Load, Setup, bolt_hold, load_direction, torque_axis
@@ -658,6 +658,10 @@ class InfillComparison:
     spots_for: dict[str, str] = field(default_factory=dict)
     spot_notes: dict[str, str] = field(default_factory=dict)  # each search's note, by option
 
+    def spots_start(self) -> int | None:
+        """The infill (%) the searches for spots started at (Setup.spot_percent); None if there were none."""
+        return next((json.loads(basis)["start"] for basis in self.spots_for.values()), None)
+
 
 def compare_signature(setup: Setup) -> str:
     """Everything a comparison of walls and infill depends on, besides the part: the setup (at
@@ -762,9 +766,9 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
 
 def spots_basis(setup: Setup, choice: InfillChoice, rival: InfillChoice) -> str:
     """What looking for solid spots goes by, besides what compare_signature has: the option
-    they're for, the rival they have to be lighter than, and how much each load case needs to
-    hold (the safety factors)."""
-    return json.dumps({"option": choice.option.key, "rival": rival.option.key,
+    they're for, the rival they have to be lighter than, the infill spots start at, and how
+    much each load case needs to hold (the safety factors)."""
+    return json.dumps({"option": choice.option.key, "rival": rival.option.key, "start": setup.spot_percent,
                        "factors": [round(setup.case_safety_factor(case), 6) for case in setup.cases]})
 
 
@@ -778,8 +782,8 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
     note for the user when there's none.
 
     The voxels at the corners using more than their allowed strength (in any load case) get a
-    blob reaching SPOT_MARGIN past them, at the lightest of infill.SPOT_LEVELS above the
-    option's infill, and the part is analyzed again with it. Denser infill stiffens the spot,
+    blob reaching SPOT_MARGIN past them, at the lightest infill a spot may have (the setup's
+    spot_percent, see infill.spot_levels), and the part is analyzed again with it. Denser infill stiffens the spot,
     so less of the load stretches it (the infill breaks at the same stretch as solid plastic,
     see check). That's repeated until it holds, for at most SPOT_ROUNDS rounds: voxels still
     too weak outside the spots get spots of their own, and a spot with voxels still too weak
@@ -794,7 +798,7 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
     stop = should_stop or (lambda: False)
     known = known or {}
     option = infill_option(setup.infill)
-    levels = [level for level in SPOT_LEVELS if level > option.density + 1e-9]
+    levels = spot_levels(setup.spot_percent / 100.0, option.density)
     if not levels:
         return None, f"Solid spots can't help {option.label}: its infill is solid already."
     model, held = first.model, first.held

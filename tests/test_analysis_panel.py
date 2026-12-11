@@ -354,8 +354,8 @@ def test_denser_where_loaded(panel):
     texts = [panel.infill_list.item(i).text() for i in range(panel.infill_list.count())]
     assert texts[3].startswith("4 walls, 15% infill, denser where loaded · 14 g")
     note = panel.infill_note.text()
-    assert ("“Solid where loaded” and “denser where loaded” print the infill solid or denser (30% or 50%, or solid) "
-            "only in spots") in note and "Solid spots don't pay off here." in note
+    assert ("“Solid where loaded” and “denser where loaded” print the infill solid or denser (50%) only in spots"
+            ) in note and "Solid spots don't pay off here." in note
     panel.infill_list.setCurrentRow(3)
     assert panel.setup.infill == "walls4" and panel.setup.solid_spots is half
     assert panel.infill_combo.currentText() == "4 walls, 15% infill, denser where loaded"
@@ -404,6 +404,15 @@ def test_solid_spots_go_when_you_change_your_own(panel):
     assert not panel.custom_row.isHidden()
     panel.walls_spin.setValue(4)
     assert panel.setup.solid_spots is None and panel.infill_combo.findData(SPOTS_ITEM) == -1
+
+
+def test_where_spots_start_is_a_setting(panel):
+    assert panel.spot_spin.value() == 30 and panel.spot_spin.minimum() == 10 and panel.spot_spin.maximum() == 100
+    panel.spot_spin.setValue(20)
+    assert panel.setup.spot_percent == 20 and panel.edits == [1]
+    panel.setup.spot_percent = 45  # changed elsewhere (undo, say)
+    panel.refresh()
+    assert panel.spot_spin.value() == 45 and panel.edits == [1]
 
 
 def own_rows(key="custom:3:20", grams=12.9):

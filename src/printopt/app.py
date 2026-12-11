@@ -948,7 +948,10 @@ class MainWindow(QMainWindow):
             self.analysis_panel.show_infill(None, "The setup or print direction changed since these were compared. "
                                                   "Compare them again for new numbers.")
         else:
-            self.analysis_panel.show_infill(self._infill_rows(), spots_note=self.comparison.note)
+            note, start = self.comparison.note, self.comparison.spots_start()
+            if start is not None and start != self.setup.spot_percent:
+                note = f"{note} Compare again to look for spots that start at {self.setup.spot_percent}%.".strip()
+            self.analysis_panel.show_infill(self._infill_rows(), spots_note=note)
         if self.optimization is None:
             self.optimize_panel.show_result(None, message="Optimize to find a lighter or stronger shape "
                                                           "for this setup.")

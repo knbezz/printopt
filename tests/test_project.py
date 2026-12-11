@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import manifold3d
 import numpy as np
@@ -326,6 +327,23 @@ def test_odd_solid_spots_are_left_out(bracket, tmp_path, spots):
     reopened, warnings = setup_from_project(read_project(path), bracket)
     assert reopened.solid_spots is None and reopened.infill == "standard"
     assert len(warnings) == (1 if isinstance(spots, dict) else 0)  # couldn't read what's there
+
+
+@pytest.mark.parametrize("saved, kept", [(15, 15), (100, 100), (5, 30), (101, 30), ("15", 30), (None, 30),
+                                         ("missing", 30)])
+def test_where_spots_start_is_saved(bracket, tmp_path, saved, kept):
+    setup = make_setup(bracket)
+    assert setup.spot_percent == 30
+    path = tmp_path / "bracket.printopt"
+    save_project(path, bracket, replace(setup, spot_percent=20))
+    assert setup_from_project(read_project(path), bracket)[0].spot_percent == 20
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if saved == "missing":  # a project from before there was one
+        del data["settings"]["spot_percent"]
+    else:
+        data["settings"]["spot_percent"] = saved
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert setup_from_project(read_project(path), bracket)[0].spot_percent == kept
 
 
 def test_your_own_walls_and_infill_are_saved(bracket, tmp_path):

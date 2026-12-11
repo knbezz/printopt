@@ -36,6 +36,7 @@ AREAS = {
     "infill": "walls and infill",
     "solid_spots": "walls and infill",
     "custom_infill": "walls and infill",
+    "spot_percent": "spots",
 }
 _NESTED = (Setup, Support, Load, LoadCase, Zone)  # compared field by field
 

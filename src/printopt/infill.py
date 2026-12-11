@@ -18,7 +18,7 @@ sorts the squares into walls, solid layers and infill. From that come each voxel
 solid plastic (for the analysis), the weight and a rough print time.
 
 Solid spots (SolidSpots) print the infill denser in a few places only, where the part is
-loaded most: Bambu Studio modifiers set to more infill (SPOT_LEVELS, up to 100%). They change
+loaded most: Bambu Studio modifiers set to more infill (spot_levels, up to 100%). They change
 only the infill, so the walls and solid layers stay as they are; inside a spot the infill
 squares are as dense as the spot.
 
@@ -82,9 +82,18 @@ GYROID_SLOWER = 1.3
 
 SOLID = "solid"
 
-# The infill a solid spot can print with, lightest first: analysis.solid_spots starts a spot at
-# the lightest above the option's own infill, and makes it denser before making it bigger.
-SPOT_LEVELS = (0.3, 0.5, 1.0)
+# The infill a solid spot can print with (spot_levels): it starts at the setup's spot_percent
+# (SPOT_START to start with, in SPOT_START_RANGE), then these, lightest first. analysis.solid_spots
+# makes a spot denser before making it bigger.
+SPOT_STEPS = (0.5, 1.0)
+SPOT_START = 30            # %
+SPOT_START_RANGE = (10, 100)
+
+
+def spot_levels(start: float, base: float) -> list[float]:
+    """The infill a spot can print with, lightest first: `start` (0 to 1), then SPOT_STEPS
+    above it, all denser than the option's own infill `base`."""
+    return sorted({level for level in (start, *SPOT_STEPS) if level >= start - 1e-9 and level > base + 1e-9})
 
 
 def wall_thickness(walls: int) -> float:
@@ -202,7 +211,7 @@ def same_option(option: InfillOption) -> InfillOption | None:
 class SolidSpots:
     """Spots where the infill prints denser, around where the part is loaded most (found by
     analysis.solid_spots), so a light print holds without printing all of it heavier. In the
-    3MF they're Bambu Studio modifiers set to their infill: 100% (solid), or less (SPOT_LEVELS).
+    3MF they're Bambu Studio modifiers set to their infill: 100% (solid), or less (spot_levels).
 
     Closed triangle meshes, counter-clockwise seen from outside, in the part's own position
     (as modeled): smooth blobs inside the part, each with its infill (`density`, given for each

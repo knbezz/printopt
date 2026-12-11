@@ -16,8 +16,8 @@ from printopt.analysis import (
 )
 from printopt.geometry import part_from_shape
 from printopt.infill import (
-    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, MIN_LAYER_TIME, OPTIONS, SOLID, SPOT_LEVELS, TOP_LAYERS, InfillArea,
-    SolidSpots, infill_stiffness,
+    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, MIN_LAYER_TIME, OPTIONS, SOLID, TOP_LAYERS, InfillArea,
+    SolidSpots, infill_stiffness, spot_levels,
     custom_key, custom_option, infill_option, known_infill, layer_crossings, plan_prints, same_option, wall_thickness,
 )
 from printopt.materials import PLA_BASIC
@@ -469,7 +469,7 @@ def test_solid_spots_make_a_light_print_hold(bracket, light, coarse):
     assert note == "" and choice is not None
     # Here 50% infill in the spots is enough (30% isn't), so they aren't printed solid.
     assert choice.option.key == "standard" and choice.label == "2 walls, 15% infill, denser where loaded"
-    assert set(choice.spots.levels) <= set(SPOT_LEVELS) and not choice.spots.solid
+    assert set(choice.spots.levels) <= {0.3, 0.5, 1.0} and not choice.spots.solid
     spotted = replace(setup, solid_spots=choice.spots)
     assert choice.result.signature == solve_signature(spotted) and choice.result.spots
     assert worst_of(check(choice.result, bracket, spotted)).ok
@@ -483,6 +483,24 @@ def test_solid_spots_make_a_light_print_hold(bracket, light, coarse):
     # Analyses already made aren't made again.
     again, _ = analysis.solid_spots(bracket, setup, first, known={choice.result.signature: choice.result})
     assert again.spots == choice.spots and again.result is choice.result
+
+
+def test_spots_start_at_the_infill_you_set(bracket, light, coarse):
+    setup, first = light
+    # Set to 100%, they're all solid; a spot needing only a little more gets the most anyway.
+    choice, note = analysis.solid_spots(bracket, replace(setup, spot_percent=100), first)
+    assert note == "" and choice.spots.solid and choice.label == "2 walls, 15% infill, solid where loaded"
+    lower, _ = analysis.solid_spots(bracket, setup, first)
+    assert lower.plan.grams < choice.plan.grams  # 50% was enough there
+
+
+def test_spot_levels():
+    assert spot_levels(0.3, 0.15) == [0.3, 0.5, 1.0]
+    assert spot_levels(0.2, 0.15) == [0.2, 0.5, 1.0]
+    assert spot_levels(0.6, 0.15) == [0.6, 1.0]
+    assert spot_levels(1.0, 0.15) == [1.0]
+    assert spot_levels(0.15, 0.25) == [0.5, 1.0]  # never as light as the rest: from the next step up
+    assert spot_levels(0.3, 1.0) == []
 
 
 def test_solid_spots_that_dont_pay_off_say_so(bracket, light, coarse):
@@ -515,7 +533,8 @@ def test_comparing_adds_solid_spots_when_they_make_the_lightest_hold(bracket, li
     assert comparison.note == " ".join(comparison.spot_notes.values())
     assert [c.plan.grams for c in comparison.choices] == sorted(c.plan.grams for c in comparison.choices)
     basis = json.loads(comparison.spots_for["standard"])
-    assert basis["option"] == "standard" and basis["rival"] == rival.option.key
+    assert basis["option"] == "standard" and basis["rival"] == rival.option.key and basis["start"] == 30
+    assert comparison.spots_start() == 30
     assert basis["factors"] == [setup.case_safety_factor(c) for c in setup.cases]
     spotted = next(c for c in comparison.choices if c.spots is not None and c.option.key == "standard")
     assert worst_of(check(spotted.result, bracket, replace(setup, solid_spots=spotted.spots))).ok
@@ -535,6 +554,9 @@ def test_comparing_adds_solid_spots_when_they_make_the_lightest_hold(bracket, li
     for other in (replace(comparison, signature="another"), replace(comparison, spots_for=elsewhere)):
         looked = compare_infill(bracket, setup, known, previous=other).spot_notes
         assert looked == {key: "Looked again." for key in comparison.spots_for}
+    # Nor with spots starting at another infill.
+    looked = compare_infill(bracket, replace(setup, spot_percent=50), known, previous=comparison)
+    assert looked.spot_notes == {key: "Looked again." for key in comparison.spots_for}
 
 
 def test_comparing_needs_a_complete_setup(bracket):

@@ -36,7 +36,7 @@ from .infill import (
     CUSTOM_PERCENT,
     CUSTOM_WALLS,
     OPTIONS,
-    SPOT_LEVELS,
+    SPOT_START_RANGE,
     TESTED_FROM,
     TOP_LAYERS,
     InfillOption,
@@ -285,6 +285,16 @@ class AnalysisPanel(QWidget):
         self.custom_note.setWordWrap(True)
         self.custom_note.setStyleSheet(f"color: {WARNING};")
         form.addRow(self.custom_note)
+        self.spot_spin = QSpinBox()
+        self.spot_spin.setRange(*SPOT_START_RANGE)
+        self.spot_spin.setSingleStep(5)
+        self.spot_spin.setSuffix("%")
+        self.spot_spin.setToolTip(
+            "The least infill a spot of denser infill gets, when Compare walls and infill looks for spots that make a "
+            "light option hold. A spot that needs only a little more than the rest gets this; one that needs more "
+            "goes up to 50%, then solid. Compare again after changing it.")
+        self.spot_spin.valueChanged.connect(self._on_spot_start)
+        form.addRow("Spots start at", self.spot_spin)
         self.compare_button = QPushButton("Compare walls and infill")
         self.compare_button.setToolTip("Analyze the part with each of these, printed in the direction above, and "
                                        "compare how strong and heavy each is and how long it takes to print. At Fine "
@@ -367,6 +377,7 @@ class AnalysisPanel(QWidget):
         self.side_combo.setCurrentIndex(match)
         self.overhang_spin.setValue(self.setup.overhang_limit)
         self.detail_combo.setCurrentIndex(max(self.detail_combo.findData(self.setup.detail), 0))
+        self.spot_spin.setValue(self.setup.spot_percent)
         self._show_infill_setting()
         self._building = False
         self._update_lay_button()
@@ -541,13 +552,15 @@ class AnalysisPanel(QWidget):
             self.infill_list.setFixedHeight(height + 2 * self.infill_list.frameWidth() + 2)
             note = (f"Gyroid infill, with {TOP_LAYERS} solid layers under the top and {BOTTOM_LAYERS} over the "
                     "bottom. Print times are rough, without heating up. Click one to print with it.")
-            labels = sorted({choice.spots.label for choice, _worst in rows if choice.spots is not None},
-                            reverse=True)  # "solid where loaded" first
+            spotted = [choice.spots for choice, _worst in rows if choice.spots is not None]
+            labels = sorted({spots.label for spots in spotted}, reverse=True)  # "solid where loaded" first
             if labels:
-                levels = " or ".join(f"{level:.0%}" for level in SPOT_LEVELS if level < 1.0)
+                levels = [f"{level:.0%}" if level < 1.0 else "solid"
+                          for level in sorted({level for s in spotted if not s.solid for level in s.levels})]
+                levels = " or ".join(levels) if len(levels) < 3 else f"{', '.join(levels[:-1])} or {levels[-1]}"
                 named = " and ".join(f"“{label}”" for label in labels)
                 named = named[0] + named[1].upper() + named[2:]
-                how = {"solid where loaded": "solid", "denser where loaded": f"denser ({levels}, or solid)"}
+                how = {"solid where loaded": "solid", "denser where loaded": f"denser ({levels})"}
                 note += (f" {named} print{'s' if len(labels) == 1 else ''} the infill "
                          f"{' or '.join(how[label] for label in labels)} only in spots around where it's loaded "
                          "most, shown in amber when it's picked. The 3MF gets them as modifiers.")
@@ -607,6 +620,11 @@ class AnalysisPanel(QWidget):
         if not self._building:
             self.setup.custom_infill = custom_key(self.walls_spin.value(), self.percent_spin.value())
             self._set_infill(self.setup.custom_infill)
+
+    def _on_spot_start(self, value: int) -> None:
+        if not self._building:
+            self.setup.spot_percent = int(value)
+            self.changed.emit()
 
     def _set_infill(self, key: str) -> None:
         self.setup.infill = key

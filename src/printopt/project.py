@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from .geometry import Feature, Part, direction_name, format_number
-from .infill import SOLID, SolidSpots, custom_option, infill_option, known_infill
+from .infill import SOLID, SPOT_START, SPOT_START_RANGE, SolidSpots, custom_option, infill_option, known_infill
 
 G = 9.80665  # m/s^2, to turn kg into N
 
@@ -143,6 +143,9 @@ class Setup:
     # picked, for the Infill setting to list and Compare walls and infill to add. When `infill`
     # is your own, it's this.
     custom_infill: str | None = None
+    # The least infill (%) a spot gets when Compare walls and infill looks for them: one that
+    # needs only a little more than the rest gets this (infill.spot_levels).
+    spot_percent: int = SPOT_START
 
     def print_up_vector(self) -> np.ndarray:
         if self.print_up is None:
@@ -414,6 +417,7 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             "overhang_limit": setup.overhang_limit,
             "infill": setup.infill,
             "custom_infill": setup.custom_infill,
+            "spot_percent": setup.spot_percent,
             "solid_spots": setup.spots().record() if setup.spots() is not None else None,
         },
         "supports": [
@@ -546,6 +550,7 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
         infill=infill,
         solid_spots=spots,
         custom_infill=custom_infill,
+        spot_percent=int(_within(settings.get("spot_percent"), SPOT_START_RANGE, SPOT_START)),
         cases=[],
     )
     dropped = 0
