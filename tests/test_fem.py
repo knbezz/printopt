@@ -114,6 +114,25 @@ def test_holding_other_nodes_matches_a_new_solver():
     assert np.linalg.norm(u - first) < 1e-8 * np.linalg.norm(first)
 
 
+def test_new_stiffness_and_held_nodes_match_a_new_solver():
+    solid = np.ones((20, 12, 8), dtype=bool)
+    solid[8:14, 3:9, 4:] = False  # a pocket
+    model = VoxelModel.from_mask(solid, np.zeros(3), 1.0)
+    p = model.node_points()
+    f = np.zeros((model.n_nodes, 3))
+    f[np.isclose(p[:, 2], 8.0)] = [0.3, -0.2, -1.0]
+    bottom = np.isclose(p[:, 2], 0.0)
+    half = bottom & (p[:, 0] < 9.5)
+    soft = np.where(model.element_centers()[:, 0] < 6.0, 0.1, 1.0)  # like infill with walls
+    solver = ElasticSolver(model, E, NU, half, max_coarse_dofs=300)
+    solver.solve(f.ravel(), tol=1e-10)
+    for scale, fixed in ((soft, bottom), (model.fill, half), (soft, half)):
+        solver.update_scale(scale, fixed)
+        u, _ = solver.solve(f.ravel(), tol=1e-10)
+        fresh, _ = ElasticSolver(model, E, NU, fixed, scale=scale, max_coarse_dofs=300).solve(f.ravel(), tol=1e-10)
+        assert np.linalg.norm(u - fresh) < 1e-8 * np.linalg.norm(fresh)
+
+
 def test_letting_go_of_everything_cant_be_solved():
     model = block((6, 4, 4))
     p = model.node_points()

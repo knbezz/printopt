@@ -47,7 +47,7 @@ from .strength import INFILL, MODE_NAMES, failure_index, failure_indexes
 from .voxels import VoxelModel, corner_weights, voxel_size_for, voxelize
 
 __all__ = ["AnalysisError", "AnalysisResult", "CaseCheck", "CaseResult", "InfillChoice", "InfillComparison",
-           "Stopped", "analyze_model", "check", "check_ready", "checked_voxels", "compare_infill",
+           "Reuse", "Stopped", "analyze_model", "check", "check_ready", "checked_voxels", "compare_infill",
            "compare_signature", "compared_options", "held_model", "held_points", "holds_in_directions",
            "load_forces", "print_pixel", "run_analysis", "solid_spots", "solve_signature", "voxel_model", "worst_of"]
 
@@ -94,6 +94,9 @@ class CaseResult:
     displacement: np.ndarray  # (nn, 3) mm
     steps: int                # solver steps it took
     touching: float | None = None  # share of the faces it rests against that it presses on (None: no such faces)
+    # For each corner on the faces it rests against (as _split_held gives them): whether it was
+    # held at the end. Another analysis of the same voxels starts from it (see Reuse).
+    pressing: np.ndarray | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -310,11 +313,27 @@ def checked_voxels(model: VoxelModel, held: np.ndarray) -> tuple[np.ndarray, flo
     return ~np.isfinite(distance), reach
 
 
+@dataclass
+class Reuse:
+    """What one analysis leaves for the next of the same voxels and supports with other
+    stiffness (other walls and infill, solid spots), when analyze_model is given it: its
+    solver, which then only gets new numbers instead of being built again, and the analysis
+    itself, whose load cases the next starts from: where it pressed on the faces it rests
+    against, and how it moved. That's most of the time saved, since finding where it presses
+    takes several solves from scratch, and hardly any from a part that's only a bit stiffer
+    or softer. It still has to settle the same way, so the numbers come out the same."""
+    model: VoxelModel | None = None  # the voxels the solver is for
+    solver: ElasticSolver | None = None
+    last: AnalysisResult | None = None
+
+
 def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray, notes=(),
                   material: Material = PLA_BASIC, progress=None, should_stop=None,
-                  start: float | None = None, shell: np.ndarray | None = None) -> AnalysisResult:
+                  start: float | None = None, shell: np.ndarray | None = None,
+                  reuse: Reuse | None = None) -> AnalysisResult:
     """Solve every load case on these voxels (see run_analysis). Solid, unless given `shell`:
-    each voxel's share of walls and solid layers when printed with setup.infill."""
+    each voxel's share of walls and solid layers when printed with setup.infill. With
+    `reuse`, it uses and leaves what it holds (see Reuse)."""
     start = time.perf_counter() if start is None else start
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
@@ -325,10 +344,18 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
     scale = None if option.solid else model.fill * (shell + (1.0 - shell) * option.infill_scale)
 
     report(f"Setting up the solver ({model.n_elements:,} voxels)", 0.05)
+    reuse = reuse if reuse is not None else Reuse()
     try:
-        solver = ElasticSolver(model, material.modulus, material.poisson, held, scale=scale, should_stop=stop)
+        if reuse.solver is not None and reuse.model is model:
+            reuse.solver.update_scale(model.fill if scale is None else scale, held)
+        else:
+            reuse.model, reuse.solver = model, None
+            reuse.solver = ElasticSolver(model, material.modulus, material.poisson, held, scale=scale,
+                                         should_stop=stop)
     except SolveError as exc:
         raise AnalysisError(str(exc)) from exc
+    solver = reuse.solver
+    before = reuse.last.cases if reuse.last is not None and reuse.last.model is model else []
 
     results = []
     count = len(setup.cases)
@@ -348,10 +375,12 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
                 raise Stopped()
             report(label, base + span * share)
 
-        touching = None
+        touching = pressing = None
         try:
             if len(resting.nodes):
-                u, steps, touching, settled = _solve_resting(solver, forces.ravel(), held, resting, progress_in_case)
+                like = next((c for c in before if c.name == case.name), None)
+                u, steps, pressing, touching, settled = _solve_resting(solver, forces.ravel(), held, resting,
+                                                                       progress_in_case, like)
                 if not settled:
                     notes.append(f"In “{case.name}”, where it presses on the face it rests against didn't quite "
                                  "settle, so that case is a little less exact.")
@@ -368,12 +397,13 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
         if np.abs(displacement).max(initial=0.0) > 0.2 * size:
             raise AnalysisError(f"In “{case.name}” the part bends more than a fifth of its size. Either the "
                                 "supports don't hold it still, or the load is far too big for it.")
-        results.append(CaseResult(case.name, solver.stresses(u), displacement, steps, touching))
+        results.append(CaseResult(case.name, solver.stresses(u), displacement, steps, touching, pressing))
     report("Done", 1.0)
     signature = solve_signature(setup if not option.solid else replace(setup, infill=SOLID))
-    return AnalysisResult(model, results, held, checked, signature, time.perf_counter() - start,
-                          notes=notes, margin=reach, infill=option.key, shell=None if option.solid else shell,
-                          spots=not option.solid and setup.spots() is not None)
+    reuse.last = AnalysisResult(model, results, held, checked, signature, time.perf_counter() - start,
+                                notes=notes, margin=reach, infill=option.key, shell=None if option.solid else shell,
+                                spots=not option.solid and setup.spots() is not None)
+    return reuse.last
 
 
 def _percent(share: float) -> str:
@@ -394,7 +424,7 @@ class _LiftsOff(Exception):
 
 
 def _solve_resting(solver: ElasticSolver, f: np.ndarray, held: np.ndarray, resting: Resting,
-                   progress) -> tuple[np.ndarray, int, float, bool]:
+                   progress, like: CaseResult | None = None) -> tuple[np.ndarray, int, np.ndarray, float, bool]:
     """Solve one load case with the faces the part rests against holding it only where it
     presses on them. Where it presses it doesn't slide either: friction and the bolts' clamp
     usually see to that.
@@ -402,21 +432,38 @@ def _solve_resting(solver: ElasticSolver, f: np.ndarray, held: np.ndarray, resti
     It starts with those faces held all over, lets go of the corners they'd have to pull,
     and holds again any that would move into what the part rests against, until that
     settles (see CONTACT_PULL). Doubling the load doesn't change where it presses, so
-    "holds N times the load" still works. Returns the displacements, the solver steps, the
-    share of the resting corners it presses on, and whether it settled within CONTACT_ROUNDS."""
+    "holds N times the load" still works. Given `like`, the same case solved on the same
+    voxels with other stiffness, it starts from where that pressed instead, and from its
+    displacements; if that doesn't hold the part still, it starts over as usual. Returns the
+    displacements, the solver steps, which resting corners are held in the end, the share
+    of them it presses on, and whether it settled within CONTACT_ROUNDS."""
+    if like is not None and like.pressing is not None and len(like.pressing) == len(resting.nodes):
+        try:
+            return _find_contact(solver, f, held, resting, progress, like.pressing, like.displacement.ravel())
+        except (SolveError, _LiftsOff):
+            pass
+    return _find_contact(solver, f, held, resting, progress)
+
+
+def _find_contact(solver: ElasticSolver, f: np.ndarray, held: np.ndarray, resting: Resting, progress,
+                  touching: np.ndarray | None = None, u: np.ndarray | None = None):
+    """_solve_resting from these corners held (all of them if None) and displacements."""
     nodes = resting.nodes
-    touching = np.ones(len(nodes), dtype=bool)
+    warm = touching is not None
+    touching = np.ones(len(nodes), dtype=bool) if touching is None else touching.copy()
     seen: set[bytes] = set()
-    u, total, settled = None, 0, False
+    total, settled = 0, False
     for round_ in range(CONTACT_ROUNDS):
         fixed = held.copy()
         fixed[nodes[~touching]] = False
         low, high = 0.8 * (1.0 - 0.5 ** round_), 0.8 * (1.0 - 0.5 ** (round_ + 1))
         try:
             solver.update_fixed(fixed)
+            if round_ == 0 and u is not None:
+                u = solver.best_multiple(u, f)  # it was solved for a stiffer or softer part
             u, steps = solver.solve(f, tol=CONTACT_TOL, x0=u, callback=_reporter(progress, low, high, CONTACT_TOL))
         except SolveError as exc:
-            if round_ == 0:
+            if round_ == 0 and not warm:
                 raise  # it isn't held even with the faces held all over
             raise _LiftsOff() from exc
         total += steps
@@ -430,7 +477,7 @@ def _solve_resting(solver: ElasticSolver, f: np.ndarray, held: np.ndarray, resti
         touching = pressing
     u, steps = solver.solve(f, tol=TOLERANCE, x0=u, callback=_reporter(progress, 0.8, 1.0, TOLERANCE))
     pushed = touching & (_pull(solver, u, f, resting) < 0)  # not those still held with a slight pull
-    return u, total + steps, float(pushed.mean()), settled
+    return u, total + steps, touching, float(pushed.mean()), settled
 
 
 def _pull(solver: ElasticSolver, u: np.ndarray, f: np.ndarray, resting: Resting) -> np.ndarray:
@@ -627,10 +674,15 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
     others = [o for o in options if results[o.key] is None]
     model = held = None
     notes: list[str] = []
+    reuse = Reuse()
     if others:
         h = voxel_size_for(part.volume, DETAIL_VOXELS["fine"])
-        report(f"Making voxels ({h:g} mm)", done)
-        model, held, notes = voxel_model(part, fine, h)
+        solid = results[SOLID]
+        if solid.model.h == h:  # its voxels, and the others start from it
+            model, held, notes, reuse.last = solid.model, solid.held, _voxel_notes(solid, setup), solid
+        else:
+            report(f"Making voxels ({h:g} mm)", done)
+            model, held, notes = voxel_model(part, fine, h)
     report("Finding the walls and infill", done + 0.02 * end)
     plans = plan_prints(part, fine.print_up_vector(), options, print_pixel(part), model, material.density, stop)
     done += 0.05 * end
@@ -640,7 +692,7 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
         results[option.key] = analyze_model(
             part, setups[option.key], model, held, notes, material,
             lambda text, f, base=base, label=option.label: report(f"{label}: {text}", base + span * f),
-            should_stop, shell=plans[options.index(option)].voxel_share)
+            should_stop, shell=plans[options.index(option)].voxel_share, reuse=reuse)
     choices = sorted((InfillChoice(o, results[o.key], plans[i]) for i, o in enumerate(options)),
                      key=lambda c: c.plan.grams)
 
@@ -653,7 +705,7 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
         else:
             spotted, note = solid_spots(part, setups[lightest.option.key], lightest.result, material, known,
                                         holding[0], lambda text, f: report(f"Solid spots: {text}", end + (1 - end) * f),
-                                        should_stop)
+                                        should_stop, reuse)
         if spotted is not None:
             choices = sorted([*choices, spotted], key=lambda c: c.plan.grams)
     report("Done", 1.0)
@@ -672,7 +724,7 @@ def spots_basis(setup: Setup, lightest: InfillChoice, rival: InfillChoice) -> st
 
 def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Material = PLA_BASIC,
                 known: dict[str, AnalysisResult] | None = None, rival: InfillChoice | None = None,
-                progress=None, should_stop=None) -> tuple[InfillChoice | None, str]:
+                progress=None, should_stop=None, reuse: Reuse | None = None) -> tuple[InfillChoice | None, str]:
     """Spots to print solid so the part holds printed with setup.infill, which it doesn't
     alone (`first` is its analysis at Fine, without spots). Returns that as a choice, and a
     note for the user when there's none.
@@ -684,7 +736,8 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
     until it holds, for at most SPOT_ROUNDS rounds. If the voxels too weak are all in the
     spots already, the spots grow by SPOT_MARGIN instead. It gives up once the spots make it
     as heavy as `rival`, a heavier option that holds without spots, or once all of it prints
-    solid."""
+    solid. Each round starts from the one before (see Reuse); `reuse` can bring a solver for
+    these voxels."""
     from .output import ShapeError, part_solid, spot_blobs  # here, so the analysis doesn't load the meshing code
 
     report = progress or (lambda text, fraction: None)
@@ -692,9 +745,8 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
     known = known or {}
     option = infill_option(setup.infill)
     model, held = first.model, first.held
-    # The notes that came with the voxels; analyze_model adds those about each load case again.
-    cases = tuple(f"In “{case.name}”" for case in setup.cases)
-    notes = [n for n in first.notes if not n.startswith(cases)]
+    notes = _voxel_notes(first, setup)
+    reuse = reuse if reuse is not None else Reuse()
     try:
         shape = part_solid(part)
     except ShapeError as exc:
@@ -734,13 +786,21 @@ def solid_spots(part: Part, setup: Setup, first: AnalysisResult, material: Mater
         if rival is not None and plan.grams >= rival.plan.grams:
             return None, (f"Solid spots don't pay off here: to make {option.label} hold, so much would print solid "
                           f"that it weighs more than {rival.label}.")
+        reuse.last = result  # where this round starts from
         result = known.get(solve_signature(current)) or analyze_model(
             part, current, model, held, notes, material,
             lambda text, f, base=base: report(f"Round {round_ + 1}: {text}", base + span * f),
-            should_stop, shell=plan.voxel_share)
+            should_stop, shell=plan.voxel_share, reuse=reuse)
     worst = worst_of(checks)
     return None, (f"Even with solid spots, {option.label} doesn't hold: with the biggest it tried, it holds "
                   f"{worst.holds:.1f}×, and needs {worst.required:g}×.")
+
+
+def _voxel_notes(result: AnalysisResult, setup: Setup) -> list[str]:
+    """The notes that came with an analysis' voxels, for analyzing them again: analyze_model
+    adds those about each load case again."""
+    cases = tuple(f"In “{case.name}”" for case in setup.cases)
+    return [n for n in result.notes if not n.startswith(cases)]
 
 
 def _near(model: VoxelModel, marked: np.ndarray, reach: float) -> np.ndarray:

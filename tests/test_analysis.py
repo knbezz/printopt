@@ -5,8 +5,9 @@ import pytest
 
 from printopt import samples
 from printopt.analysis import (
-    CONTACT_MOVE, DETAIL_VOXELS, DRAFT_SHARE, WASHER, AnalysisError, CaseCheck, Stopped, _held_nodes, _support_nodes,
-    check, held_points, holds_in_directions, load_forces, run_analysis, solve_signature, surface_samples, worst_of,
+    CONTACT_MOVE, DETAIL_VOXELS, DRAFT_SHARE, WASHER, AnalysisError, CaseCheck, Reuse, Stopped, _held_nodes,
+    _support_nodes, analyze_model, check, held_points, holds_in_directions, load_forces, run_analysis,
+    solve_signature, surface_samples, worst_of,
 )
 from printopt.geometry import part_from_shape
 from printopt.project import G, Load, LoadCase, Setup, Support
@@ -339,6 +340,24 @@ def test_resting_on_its_mount_makes_the_print_direction_matter(bracket, result, 
     # The knock bends the upright, which works across its layers when printed upright.
     assert upright[1].mode.startswith("layers")
     assert on_side[1].holds > 1.2 * upright[1].holds
+
+
+def test_analyzing_again_from_a_stiffer_part_comes_out_the_same(bracket, resting):
+    # Walls and infill: stiff low down, soft above, so it bends and presses differently.
+    setup = replace(resting_setup(bracket), infill="standard")
+    shell = np.where(resting.model.element_centers()[:, 2] < 4.0, 1.0, 0.3)
+    fresh = analyze_model(bracket, setup, resting.model, resting.held, shell=shell)
+    reuse = Reuse(last=resting)
+    again = analyze_model(bracket, setup, resting.model, resting.held, shell=shell, reuse=reuse)
+    assert reuse.model is resting.model and reuse.solver is not None and reuse.last is again
+    assert again.cases[1].steps < 0.6 * fresh.cases[1].steps  # it starts where the solid part pressed
+    first, second = check(fresh, bracket, setup), check(again, bracket, setup)
+    for a, b in zip(first, second):
+        assert b.holds == pytest.approx(a.holds, rel=0.01)
+    # And back to solid, with the same solver given new numbers.
+    solid = analyze_model(bracket, resting_setup(bracket), resting.model, resting.held, reuse=reuse)
+    for a, b in zip(check(resting, bracket, resting_setup(bracket)), check(solid, bracket, resting_setup(bracket))):
+        assert b.holds == pytest.approx(a.holds, rel=0.01)
 
 
 def test_lifting_off_everything_it_rests_against_is_an_error(bracket):

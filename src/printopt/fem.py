@@ -9,9 +9,10 @@ The voxels are 8-node bricks with Wilson's extra bending modes, so they don't co
 stiff when a wall is only 2 or 3 voxels thick.
 
 The optimizer solves the same voxels over and over with new stiffnesses: `update_scale`
-redoes only the numbers, not the bookkeeping of which voxels and corners exist. Likewise
-`update_fixed` for new held corners, which the analysis needs for faces the part rests
-against. The inner loop runs as compiled code on all CPU cores (Numba).
+redoes only the numbers, not the bookkeeping of which voxels and corners exist (and so does
+comparing walls and infill). Likewise `update_fixed` for new held corners, which the
+analysis needs for faces the part rests against. The inner loop runs as compiled code on
+all CPU cores (Numba).
 """
 
 from __future__ import annotations
@@ -575,14 +576,42 @@ class ElasticSolver:
         fine = self.fine
         return np.where(fine.fixed, fine.product(u) - f, 0.0)
 
-    def update_scale(self, scale: np.ndarray) -> None:
-        """New stiffness multipliers for the voxels (same voxels, same supports). Only the
-        coarse grids' numbers are redone, which is much quicker than a new solver."""
+    def best_multiple(self, x: np.ndarray, f: np.ndarray) -> np.ndarray:
+        """x (with the held displacements at zero) times the number that brings it closest
+        to the solution for loads f, as the stiffness measures it: a good start for solve
+        when x was solved for a stiffer or softer version of the part."""
         fine = self.fine
+        x = np.where(fine.free, x, 0.0)
+        energy = float(x @ fine.apply(x))
+        return x * (float(np.where(fine.free, f, 0.0) @ x) / energy) if energy > 0 else x
+
+    def update_scale(self, scale: np.ndarray, fixed: np.ndarray | None = None) -> None:
+        """New stiffness multipliers for the voxels (same voxels), and with `fixed` (given
+        like when building) a different set of held nodes too. Only the coarse grids' numbers
+        are redone, which is much quicker than a new solver. As in update_fixed, the smoothing
+        keeps its damping: that hardly depends on the stiffness or on which nodes are held."""
+        fine = self.fine
+        if fixed is not None:
+            fixed = np.asarray(fixed, dtype=bool)
+            fixed = fixed.ravel() if fixed.ndim == 2 else np.repeat(fixed, 3)
+            if np.array_equal(fixed, fine.fixed):
+                fixed = None
+            else:
+                fine.set_fixed(fixed.copy())
+                for link in self._links:
+                    link._shared = None  # its matrices for voxels with a held corner are out of date
         fine.set_values(fine.K, np.array(scale, dtype=float))
         for link, finer, coarser in zip(self._links, self.levels[:-1], self.levels[1:]):
-            coarser.set_values(link.galerkin(finer), None)
-        self._factor_coarsest()
+            K = link.galerkin(finer)
+            if fixed is not None:
+                coarser.set_fixed(link._held_below(K))
+            coarser.set_values(K, None)
+            if fixed is not None:
+                link._connect(finer, coarser)
+        if fixed is None:
+            self._factor_coarsest()
+        else:
+            self._finish_coarsest()
 
     def _factor_coarsest(self) -> None:
         last = self.levels[-1]
