@@ -1,5 +1,5 @@
-"""Walls and infill: how Bambu Studio builds a print, and what that means for its strength,
-weight and print time. Lengths in mm, weights in g, times in s.
+"""Walls and infill: how Bambu Studio builds a print, and what that means for its strength
+and weight. Lengths in mm, weights in g.
 
 A print is a skin of solid plastic around a light infill. Walls run around the outline of
 each layer, a few solid layers close it off at the top and bottom, and the infill fills the
@@ -15,7 +15,7 @@ range, gyroid too (custom_option). Its key says what it is, like "custom:3:20".
 
 `plan_prints` cuts the part into its real layers, each a grid of small squares (pixels), and
 sorts the squares into walls, solid layers and infill. From that come each voxel's share of
-solid plastic (for the analysis), the weight and a rough print time.
+solid plastic (for the analysis) and the weight.
 
 Solid spots (SolidSpots) print the infill denser in a few places only, where the part is
 loaded most: Bambu Studio modifiers set to more infill (spot_levels, up to 100%). They change
@@ -54,10 +54,8 @@ from .voxels import VoxelModel
 from .voxels import _crossings as _ray_crossings
 
 LAYER_HEIGHT = 0.2   # mm: Bambu Studio's standard layers on the P1S, which the material numbers are for
-OUTER_WALL = 0.42    # line widths, mm
+OUTER_WALL = 0.42    # wall line widths, mm
 INNER_WALL = 0.45
-SOLID_LINE = 0.42    # in the solid layers
-SPARSE_LINE = 0.45   # in the infill
 SQUISH = LAYER_HEIGHT * (1.0 - math.pi / 4.0)  # side by side, lines overlap this much (their sides are round)
 TOP_LAYERS = 5       # solid layers under a face that looks up (1 mm)...
 BOTTOM_LAYERS = 3    # ...and over one that looks down (0.6 mm)
@@ -67,18 +65,6 @@ BOTTOM_LAYERS = 3    # ...and over one that looks down (0.6 mm)
 # printed (2340 and 34 MPa). 0.15^1.5 is 5.8%, a little on the safe side. No test of gyroid
 # pulled across its layers was found: it's assumed to scale the same way there.
 INFILL_EXPONENT = 1.5
-
-# For the print time: the speed (mm/s) and acceleration (mm/s²) of each kind of line, from the
-# same profile; the first layer's speeds for walls and for the rest, and its acceleration.
-SPEEDS = {"outer": (200.0, 5000.0), "inner": (300.0, 10000.0), "top": (200.0, 2000.0),
-          "solid": (250.0, 10000.0), "sparse": (270.0, 10000.0)}
-FIRST_LAYER = (50.0, 105.0, 500.0)
-MAX_FLOW = 21.0       # mm³/s: PLA Basic melts no faster than this, so faster lines are slowed to it
-MIN_LAYER_TIME = 4.0  # s: a quicker layer is slowed down, to give it time to cool
-# Two rough guesses, not from the profile: the time each layer spends moving up, travelling and
-# retracting, and how much slower than its set speed gyroid prints (the printer slows on its curves).
-LAYER_CHANGE = 0.8
-GYROID_SLOWER = 1.3
 
 SOLID = "solid"
 
@@ -374,7 +360,6 @@ class PrintPlan:
     """How a part prints with one option, in one print direction (see plan_prints)."""
     option: InfillOption
     grams: float
-    seconds: float                  # rough, see _layer_seconds
     solid_share: float              # share of the part printed solid: walls and solid layers
     voxel_share: np.ndarray | None  # (ne,) each voxel's share of that, when planned on voxels
     # (ne,) how stiff and strong each voxel is, as a share of solid plastic: its solid share,
@@ -386,9 +371,9 @@ class PrintPlan:
 def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None = None,
                 density: float = PLA_BASIC.density, should_stop=None,
                 spots: SolidSpots | None = None, areas=()) -> list[PrintPlan]:
-    """How each of `options` prints with `up` pointing up: its weight, a rough print time and
-    how much of it is solid. With a voxel `model`, also each voxel's share of solid plastic,
-    how stiff it is and its share in your own `areas`.
+    """How each of `options` prints with `up` pointing up: its weight and how much of it is
+    solid. With a voxel `model`, also each voxel's share of solid plastic, how stiff it is and
+    its share in your own `areas`.
 
     Each layer is sampled at its middle height on a grid of `pixel` mm squares (about a quarter
     of a voxel). The walls are the squares closer to the layer's outline than the walls reach;
@@ -422,16 +407,12 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
     spot_layers = [(level, sliced(spots.at(level))) for level in spots.levels] if spots is not None else []
     areas = [a for a in areas if len(a.triangles)]
     area_layers = [sliced(a) for a in areas]
-    ends, _, level = layer_crossings(points, triangles, local[:, 2], levels)
-    outline = np.bincount(level, weights=np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1), minlength=n_layers)
     across_u = origin[0] + (np.arange(nu) + 0.5) * pixel
     across_v = origin[1] + (np.arange(nv) + 0.5) * pixel
     tally = _VoxelTally(model, len(options)) if model is not None else None
-    area = pixel * pixel
     inside_count = 0
     solid_count = np.zeros(len(options))
     infill_count = np.zeros(len(options))  # the infill squares, each counted as much as it's dense
-    seconds = np.zeros(len(options))
 
     for k in range(n_layers):
         if stop():
@@ -453,7 +434,6 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
 
             above = [layers.get(k + t) for t in range(1, TOP_LAYERS + 1)]
             skin = inside & ~(all_of(above) & all_of(layers.get(k - t) for t in range(1, BOTTOM_LAYERS + 1)))
-            exposed = inside & ~all_of(above[:1])  # nothing on top: the top surface
             depth = ndimage.distance_transform_edt(inside, sampling=pixel) - pixel / 2  # in from the outline
             inside_count += int(inside.sum())
             if tally is not None:
@@ -493,10 +473,6 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
                 if tally is not None:
                     stiff = np.where(solid, 1.0, infill_stiffness(dense))
                     tally.add(i, solid[ii, jj], stiff[ii, jj], in_area[ii, jj])
-                seconds[i] += _layer_seconds(
-                    float(outline[k]), wall.sum() * area, (exposed & ~wall).sum() * area,
-                    (solid & ~wall & ~exposed).sum() * area, float(dense[rest].sum()) * area, rest.sum() * area,
-                    first=k == 0)
         layers.forget(k + 1 - BOTTOM_LAYERS)
         for sliced_more in [*(s for _level, s in spot_layers), *area_layers]:
             sliced_more.forget(k + 1)
@@ -506,8 +482,7 @@ def plan_prints(part: Part, up, options, pixel: float, model: VoxelModel | None 
     for i, option in enumerate(options):
         solid_share = solid_count[i] / inside_count if inside_count else 1.0
         plastic = (solid_count[i] + infill_count[i]) / inside_count if inside_count else 1.0
-        plans.append(PrintPlan(option, part.volume * plastic * density / 1000.0, float(seconds[i]),
-                               float(solid_share), *shares[i]))
+        plans.append(PrintPlan(option, part.volume * plastic * density / 1000.0, float(solid_share), *shares[i]))
     return plans
 
 
@@ -643,46 +618,3 @@ class _VoxelTally:
         self._elements = []
         self._values = [[[] for _ in range(self.KINDS)] for _ in self._values]
         self._pending = 0
-
-
-def _layer_seconds(outline: float, wall: float, top: float, solid: float, sparse: float, rest: float,
-                   first: bool = False) -> float:
-    """A rough time for one layer, from the areas (mm²) of its walls, its top surface, the rest
-    of what's solid (solid layers and solid infill) and its infill (`rest`; `sparse` is that
-    with each square counted as much as it's dense), and the length of its outline: each kind
-    of line at its own speed, slowed by starting and stopping (each wall a loop of the
-    outline, the other lines across the layer)."""
-    outer = min(outline, wall / (OUTER_WALL - SQUISH))
-    inner = max(wall - outer * (OUTER_WALL - SQUISH), 0.0) / (INNER_WALL - SQUISH)
-    top_lines = top / (SOLID_LINE - SQUISH)
-    solid_lines = solid / (SOLID_LINE - SQUISH)
-    sparse_lines = sparse / (SPARSE_LINE - SQUISH)
-    loop = max(outline, 1.0)
-    chord = float(np.clip(math.pi * (top + solid + rest) / outline, 1.0, 200.0)) if outline > 0 else 10.0  # average line
-    if first:
-        walls_speed, rest_speed, accel = FIRST_LAYER
-        t = (_lines(outer + inner, loop, walls_speed, accel)
-             + _lines(top_lines + solid_lines + sparse_lines, chord, rest_speed, accel))
-    else:
-        t = (_lines(outer, loop, *_speed("outer", OUTER_WALL)) + _lines(inner, loop, *_speed("inner", INNER_WALL))
-             + _lines(top_lines, chord, *_speed("top", SOLID_LINE))
-             + _lines(solid_lines, chord, *_speed("solid", SOLID_LINE))
-             + GYROID_SLOWER * _lines(sparse_lines, chord, *_speed("sparse", SPARSE_LINE)))
-    return max(t + LAYER_CHANGE, MIN_LAYER_TIME)
-
-
-def _speed(kind: str, width: float) -> tuple[float, float]:
-    """The speed and acceleration of a kind of line, slowed to what the filament can melt."""
-    speed, accel = SPEEDS[kind]
-    return min(speed, MAX_FLOW / ((width - SQUISH) * LAYER_HEIGHT)), accel
-
-
-def _lines(length: float, line: float, speed: float, accel: float) -> float:
-    """Time to print `length` mm as lines `line` mm long, each starting and ending at a stop."""
-    if length <= 0:
-        return 0.0
-    if line >= speed * speed / accel:
-        each = line / speed + speed / accel
-    else:  # too short to get up to speed
-        each = 2.0 * math.sqrt(line / accel)
-    return length / line * each

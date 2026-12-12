@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 from printopt import analysis, samples
 from printopt.analysis import AnalysisResult, CaseCheck, CaseResult, InfillChoice, InfillComparison, worst_of
 from printopt.analysis_panel import (
-    CUSTOM_ITEM, PRINT_SIDES, SPOTS_ITEM, UNTESTED, AnalysisPanel, AnalysisThread, WrappedList, print_time,
+    CUSTOM_ITEM, PRINT_SIDES, SPOTS_ITEM, UNTESTED, AnalysisPanel, AnalysisThread, WrappedList,
 )
 from printopt.geometry import part_from_shape
 from printopt.infill import OPTIONS, PrintPlan, SolidSpots, custom_option
@@ -308,10 +308,9 @@ def test_finding_print_directions_runs_in_the_background(app, bracket):
 def fake_rows(holds=(3.3, 3.4, 7.1, 11.0), required=4.0):
     """The four options as compared, with these load multiples."""
     rows = []
-    for (key, grams, minutes), held in zip((("standard", 11.2, 21), ("walls4", 14.5, 22), ("strength", 18.7, 23),
-                                            ("solid", 24.5, 31)), holds):
+    for (key, grams), held in zip((("standard", 11.2), ("walls4", 14.5), ("strength", 18.7), ("solid", 24.5)), holds):
         option = OPTIONS[key]
-        choice = InfillChoice(option, None, PrintPlan(option, grams, minutes * 60.0, 0.5, None))
+        choice = InfillChoice(option, None, PrintPlan(option, grams, 0.5, None))
         rows.append((choice, fake_check("All load cases", held, required)))
     return rows
 
@@ -331,8 +330,8 @@ def test_compared_walls_and_infill(panel):
     assert panel.infill_list.isHidden()
     panel.show_infill(fake_rows())
     texts = [panel.infill_list.item(i).text() for i in range(panel.infill_list.count())]
-    assert texts[0] == "2 walls, 15% infill · 11 g · about 21 min\nholds 3.3×, needs 4×"
-    assert texts[3].startswith("Solid (100% infill) · 24 g · about 31 min")
+    assert texts[0] == "2 walls, 15% infill\nholds 3.3×, needs 4×"
+    assert texts[3].startswith("Solid (100% infill)\n")
     assert [t.endswith(" · lightest that holds") for t in texts] == [False, False, True, False]
     assert [panel.infill_list.item(i).font().bold() for i in range(4)] == [False, False, True, False]
     assert panel.infill_list.currentRow() == 3  # what it's set to: solid
@@ -350,7 +349,7 @@ def spotted_rows():
     """fake_rows, with 2 walls and 15% infill holding with solid spots after it."""
     rows = fake_rows()
     option = OPTIONS["standard"]
-    choice = InfillChoice(option, None, PrintPlan(option, 12.6, 23 * 60.0, 0.6, None), SPOTS)
+    choice = InfillChoice(option, None, PrintPlan(option, 12.6, 0.6, None), SPOTS)
     rows.insert(1, (choice, fake_check("All load cases", 4.2, 4.0)))
     return rows
 
@@ -358,7 +357,7 @@ def spotted_rows():
 def test_solid_where_loaded(panel):
     panel.show_infill(spotted_rows())
     texts = [panel.infill_list.item(i).text() for i in range(panel.infill_list.count())]
-    assert texts[1] == ("2 walls, 15% infill, solid where loaded · 13 g · about 23 min\n"
+    assert texts[1] == ("2 walls, 15% infill, solid where loaded\n"
                         "holds 4.2×, needs 4× · lightest that holds")
     assert "amber" in panel.infill_note.text() and "modifiers" in panel.infill_note.text()
     combo = panel.infill_combo
@@ -382,11 +381,11 @@ def test_denser_where_loaded(panel):
     half = SolidSpots(SPOTS.points, SPOTS.triangles, np.full(4, 0.5))
     rows = spotted_rows()
     option = OPTIONS["walls4"]
-    choice = InfillChoice(option, None, PrintPlan(option, 13.6, 24 * 60.0, 0.6, None), half)
+    choice = InfillChoice(option, None, PrintPlan(option, 13.6, 0.6, None), half)
     rows.insert(3, (choice, fake_check("All load cases", 4.1, 4.0)))
     panel.show_infill(rows, spots_note="Solid spots don't pay off here.")
     texts = [panel.infill_list.item(i).text() for i in range(panel.infill_list.count())]
-    assert texts[3].startswith("4 walls, 15% infill, denser where loaded · 14 g")
+    assert texts[3].startswith("4 walls, 15% infill, denser where loaded\n")
     note = panel.infill_note.text()
     assert ("“Solid where loaded” and “denser where loaded” print the infill solid or denser (50%) only in spots"
             ) in note and "Solid spots don't pay off here." in note
@@ -453,7 +452,7 @@ def own_rows(key="custom:3:20", grams=12.9):
     """fake_rows, with your own compared too, holding."""
     rows = fake_rows()
     option = custom_option(key)
-    choice = InfillChoice(option, None, PrintPlan(option, grams, 22 * 60.0, 0.55, None))
+    choice = InfillChoice(option, None, PrintPlan(option, grams, 0.55, None))
     rows.insert(1, (choice, fake_check("All load cases", 4.1, 4.0)))
     return rows
 
@@ -465,7 +464,7 @@ def test_your_own_in_the_comparison(panel):
     assert "Compare again to add your own (3 walls, 20% infill)." in panel.infill_note.text()
     panel.show_infill(own_rows())
     assert "Compare again" not in panel.infill_note.text()
-    assert panel.infill_list.item(1).text() == ("3 walls, 20% infill · 13 g · about 22 min\n"
+    assert panel.infill_list.item(1).text() == ("3 walls, 20% infill\n"
                                                 "holds 4.1×, needs 4× · lightest that holds")
     panel.infill_list.setCurrentRow(1)
     assert panel.setup.infill == "custom:3:20" and panel.infill_combo.currentText() == "3 walls, 20% infill (custom)"
@@ -515,10 +514,6 @@ def test_an_out_of_date_comparison_says_so(panel):
     panel.show_infill(fake_rows())
     panel.show_infill(None, "The setup changed.")
     assert panel.infill_list.isHidden() and "The setup changed." in panel.infill_note.text()
-
-
-def test_print_times():
-    assert print_time(20) == "1 min" and print_time(21 * 60 + 10) == "21 min" and print_time(125 * 60) == "2 h 05 min"
 
 
 def test_suggested_directions_say_theyre_for_a_solid_print(panel, bracket):

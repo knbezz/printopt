@@ -656,7 +656,7 @@ class InfillChoice:
     """One way to fill the part, analyzed in the print direction (see compare_infill)."""
     option: InfillOption
     result: AnalysisResult
-    plan: PrintPlan  # its weight and print time
+    plan: PrintPlan  # its weight: the choices go lightest first
     spots: SolidSpots | None = None  # denser where it's loaded most (see solid_spots)
 
     @property
@@ -703,7 +703,7 @@ def compare_infill(part: Part, setup: Setup, known: dict[str, AnalysisResult] | 
                    material: Material = PLA_BASIC, progress=None, should_stop=None,
                    previous: InfillComparison | None = None) -> InfillComparison:
     """Analyze the part at Fine with each of compared_options, printed in the setup's print
-    direction (with your own infill areas), and work out each one's weight and print time. If
+    direction (with your own infill areas), and work out each one's weight. If
     some option holds, then for each lighter one that doesn't, it also looks for solid spots
     that make it hold for less plastic than the lightest that holds (see solid_spots).
     Analyses in `known` (by their signature) are used instead of analyzing again, and so are

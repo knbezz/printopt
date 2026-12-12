@@ -1,4 +1,4 @@
-"""Walls and infill: what's printed solid, the weight and print time, and how the analysis
+"""Walls and infill: what's printed solid, the weight, and how the analysis
 and the comparison use them."""
 
 import json
@@ -16,7 +16,7 @@ from printopt.analysis import (
 )
 from printopt.geometry import part_from_shape
 from printopt.infill import (
-    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, MIN_LAYER_TIME, OPTIONS, SOLID, TOP_LAYERS, InfillArea,
+    BOTTOM_LAYERS, INFILL_EXPONENT, LAYER_HEIGHT, OPTIONS, SOLID, TOP_LAYERS, InfillArea,
     SolidSpots, infill_stiffness, spot_levels,
     custom_key, custom_option, infill_option, known_infill, layer_crossings, plan_prints, same_option, wall_thickness,
 )
@@ -185,7 +185,7 @@ def test_solid_spots_print_the_infill_solid_there(box):
     assert np.allclose(spotted[0].voxel_share[inside], 1.0)
     assert np.allclose(spotted[0].voxel_share[~inside], plain[0].voxel_share[~inside])
     # Printed solid anyway, the spots change nothing.
-    assert spotted[1].grams == pytest.approx(plain[1].grams) and spotted[1].seconds == pytest.approx(plain[1].seconds)
+    assert spotted[1].grams == pytest.approx(plain[1].grams)
 
 
 def test_spots_with_less_infill_are_lighter_and_softer(box):
@@ -250,20 +250,6 @@ def test_your_own_area_wins_over_the_spots(box):
     assert both.grams == pytest.approx(only_area.grams) and both.grams < spotted.grams
 
 
-def test_solid_spots_take_longer_to_print():
-    # Wide, so its layers take longer than the shortest a layer may (MIN_LAYER_TIME).
-    plate = part_from_shape(Box(60, 60, 6), name="plate")
-    spots = spot_box((-15, -15, -1), (15, 15, 1))
-    options = [OPTIONS["standard"], OPTIONS[SOLID]]
-    plain, spotted = (plan_prints(plate, [0, 0, 1], options, 0.2, spots=s) for s in (None, spots))
-    assert plain[0].seconds < spotted[0].seconds < plain[1].seconds  # solid infill takes longer, but not that long
-    assert spotted[1].seconds == pytest.approx(plain[1].seconds)
-    # Spots with less infill take less longer.
-    half = SolidSpots(spots.points, spots.triangles, np.full(len(spots.triangles), 0.5))
-    halved = plan_prints(plate, [0, 0, 1], options[:1], 0.2, spots=half)[0]
-    assert plain[0].seconds < halved.seconds < spotted[0].seconds
-
-
 def test_solid_spots_are_sliced_in_the_print_direction(box):
     spots = spot_box((-3, -3, -2), (3, 3, 2))
     plain, spotted = (plan_prints(box, [1, 1, 1], [OPTIONS["standard"]], 0.1, spots=s)[0] for s in (None, spots))
@@ -307,18 +293,6 @@ def test_spots_can_print_less_than_solid():
     record = json.loads(json.dumps(graded.record()))
     assert SolidSpots.from_record(record) == graded and "density" not in dense.record()
     assert SolidSpots.from_record({**record, "density": dense.record()["points"]}) is None  # not one per triangle
-
-
-# ------------------------------------------------------------------ print time
-
-def test_print_times(box):
-    upright = plan_prints(box, [0, 0, 1], OPTIONS.values(), 0.1)
-    lying = plan_prints(box, [1, 0, 0], OPTIONS.values(), 0.1)
-    for a, b in zip(upright, lying):
-        assert 0 < a.seconds < b.seconds  # twice the layers
-        assert b.seconds >= 100 * MIN_LAYER_TIME  # each layer gets time to cool
-    assert upright[-1].seconds > upright[0].seconds  # solid takes longer
-    assert 3 * 60 < upright[0].seconds < 10 * 60  # a 20 x 20 x 10 mm box: minutes, not seconds or hours
 
 
 def test_stopping(box):

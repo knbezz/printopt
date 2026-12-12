@@ -145,12 +145,6 @@ def direction_title(d: PrintDirection, search: DirectionSearch) -> str:
     return ""
 
 
-def print_time(seconds: float) -> str:
-    """A print time, like 25 min or 2 h 05 min."""
-    minutes = max(int(round(seconds / 60.0)), 1)
-    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d} min"
-
-
 def infill_text(option: InfillOption) -> str:
     """An option as the Infill setting lists it, like "6 walls, 25% infill (like Bambu's Strength preset)"."""
     return f"{option.label} ({option.note})" if option.note else option.label
@@ -600,7 +594,7 @@ class AnalysisPanel(QWidget):
         self.infill_list.clear()
         for choice, worst in rows:
             plan = choice.plan
-            first = f"{choice.label} · {plan.grams:.0f} g · about {print_time(plan.seconds)}"
+            first = choice.label
             if worst is None:
                 second = "no load stresses it"
             else:
@@ -618,7 +612,7 @@ class AnalysisPanel(QWidget):
         if rows:
             self.infill_list.fit()
             note = (f"Gyroid infill, with {TOP_LAYERS} solid layers under the top and {BOTTOM_LAYERS} over the "
-                    "bottom. Print times are rough, without heating up. Click one to print with it.")
+                    "bottom. Click one to print with it.")
             spotted = [choice.spots for choice, _worst in rows if choice.spots is not None]
             labels = sorted({spots.label for spots in spotted}, reverse=True)  # "solid where loaded" first
             if labels:
