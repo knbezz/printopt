@@ -6,7 +6,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from printopt import navigation as nav
-from printopt.viewcube import cube_mesh, label_meshes
+from printopt.viewcube import compass_letter, compass_letters, compass_mesh, cube_mesh, label_meshes
 
 FRONT_VIEW = nav.camera((0, -100, 0), (0, 0, 0), (0, 0, 1))
 
@@ -215,3 +215,20 @@ def test_the_arrows_only_show_looking_straight_at_a_face():
     camera.SetViewUp(0, 0, 1)
     cube.sync()
     assert cube.facing == (0, -1, 0) and shown("step") == shown("roll") == {True}
+
+
+def test_the_compass_ring_lies_around_the_cubes_foot():
+    ring = compass_mesh()
+    assert np.allclose(np.asarray(ring.points)[:, 2], -1.0)
+    radius = np.hypot(*np.asarray(ring.points)[:, :2].T)
+    assert radius.min() > 1.2 and radius.max() < 1.8  # clear of the cube, inside the square
+    letters = compass_letters()
+    assert np.asarray(letters.points)[:, 2].min() > -1.0  # a hair above the ring
+
+
+def test_clicking_the_compass_at_a_letter_names_it():
+    assert compass_letter((0.0, 1.5, -1.0)) == "N"  # the back
+    assert compass_letter((1.5, 0.3, -1.0)) == "E"
+    assert compass_letter((0.0, -1.5, -1.0)) == "S"
+    assert compass_letter((-1.5, -0.2, -1.0)) == "W"
+    assert compass_letter((1.06, 1.06, -1.0)) == ""  # between them: only for dragging

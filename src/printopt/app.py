@@ -657,7 +657,8 @@ class MainWindow(QMainWindow):
         if shown.weakest is not None:
             spot = points[np.argmin(np.linalg.norm(points - shown.weakest, axis=1))]  # on the surface
             label = short_spot_label(shown) if short else spot_label(shown)
-        view.show_results(values, spot, label, held_areas(self.part, self.setup), held)
+        arrow = (shown.pull, shown.pulls) if spot is not None and shown.pull is not None else None
+        view.show_results(values, spot, label, held_areas(self.part, self.setup), held, arrow)
 
     # ------------------------------------------------------------ picking a print direction side by side
 
@@ -707,7 +708,7 @@ class MainWindow(QMainWindow):
             return
         self._choosing = None
         self.view_stack.setCurrentWidget(self.view)
-        self.view.set_axes(picked.axes, animate=False)
+        self.view.set_axes(picked.base_axes, animate=False)
         self.view.look_like(picked.camera())
         if not self.analysis_panel.use_direction(d.up):
             self._update_overlays()  # printing that way already: only back to the one view

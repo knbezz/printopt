@@ -272,3 +272,54 @@ def test_a_file_opens_on_a_thread_of_its_own_while_the_window_is_on_screen(empty
     empty_window.open_file(broken)
     assert problems and "couldn't be read" in problems[0]
     assert empty_window.part.volume == pytest.approx(4000)  # still the boxes
+
+
+def test_your_own_home_on_the_viewcube(window):
+    view = window.view
+    view.cube_clicked(Hit("region", (0, 0, 1)))  # TOP
+    view.set_home_here()
+    view.cube_clicked(Hit("region", (1, 0, 0)))  # RIGHT
+    view.view_iso()  # the house, or the menu's Home
+    assert np.allclose(view.camera().direction, (0, 0, -1))
+    view.reset_home()
+    view.view_iso()
+    assert np.allclose(view.camera().direction, -np.array([1, -1, 1]) / np.sqrt(3))
+
+
+def test_your_own_front_on_the_viewcube(window):
+    view = window.view
+    view.cube_clicked(Hit("region", (1, 0, 0)))  # looking from the right
+    before = view.camera()
+    view.set_front_here()
+    assert np.allclose(view.camera().direction, before.direction)  # the view doesn't move...
+    assert np.allclose(view.cube.axes @ (0, -1, 0), (1, 0, 0))  # ...the cube's FRONT turns to it
+    assert np.allclose(view.cube.axes @ (0, 0, 1), (0, 0, 1))  # and TOP stays the top
+    view.cube_clicked(Hit("region", (0, -1, 0)))  # FRONT
+    assert np.allclose(view.camera().direction, (-1, 0, 0))
+    view.cube_clicked(Hit("compass", name="E"))  # the compass goes by it too
+    assert np.allclose(view.camera().direction, (0, -1, 0))
+    view.cube_clicked(Hit("region", (0, 0, 1)))  # straight down: no side to be the front
+    assert not view.can_set_front()
+    view.reset_front()
+    assert np.allclose(view.cube.axes, np.eye(3))
+
+
+def test_the_compass_looks_from_its_letters(window):
+    view = window.view
+    view.cube_clicked(Hit("compass", name="N"))  # N is the back
+    assert np.allclose(view.camera().direction, (0, -1, 0))
+    view.cube_clicked(Hit("compass", name="E"))
+    assert np.allclose(view.camera().direction, (-1, 0, 0))
+    before = view.camera()
+    view.cube_clicked(Hit("compass"))  # on the ring between letters: only dragging does anything
+    assert np.allclose(view.camera().direction, before.direction)
+
+
+def test_your_own_home_and_front_go_with_another_part(window):
+    view = window.view
+    view.cube_clicked(Hit("region", (1, 0, 0)))
+    view.set_home_here()
+    view.set_front_here()
+    window._set_dirty(False)
+    window.open_file(PROJECT_DIR / "samples" / "bracket.printopt")  # the part again, read anew
+    assert view._home is None and np.allclose(view.cube.axes, np.eye(3))

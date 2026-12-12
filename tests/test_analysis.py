@@ -181,6 +181,7 @@ def test_results_are_plausible(bracket, result):
         assert np.isfinite(c.holds) and 2.0 < c.holds < 30.0
         assert 0.1 < c.max_move < 3.0
         assert c.near
+        assert c.pull is not None and np.linalg.norm(c.pull) == pytest.approx(1.0)  # for the arrow
     assert np.isnan(checks[0].use).any() and np.nanmax(checks[0].use) == pytest.approx(checks[0].peak_use)
 
 

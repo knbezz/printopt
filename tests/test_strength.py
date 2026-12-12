@@ -2,7 +2,8 @@ import numpy as np
 import pytest
 
 from printopt.materials import PLA_BASIC
-from printopt.strength import ALONG, APART, SLIDING, failure_index, failure_indexes, failure_measures, index_bounds
+from printopt.strength import (ALONG, APART, SLIDING, failure_index, failure_indexes, failure_measures, index_bounds,
+                               pull_direction)
 
 M = PLA_BASIC
 
@@ -98,3 +99,21 @@ def test_many_print_directions_at_once_match_one_at_a_time():
     for k, up in enumerate(ups):
         alone, _ = failure_index(s, up, M)
         assert together[:, k] == pytest.approx(alone, rel=1e-9)
+
+
+# ------------------------------------------------------------------ the arrow at the weakest spot
+
+def test_the_pull_goes_the_way_its_stretched():
+    d, pulls = pull_direction([10.0, 0, 0, 0, 0, 0])
+    assert pulls and np.allclose(d, [1, 0, 0])
+    d, pulls = pull_direction([0, 0, -10.0, 0, 0, 0])  # squeezed: a push
+    assert not pulls and np.allclose(d, [0, 0, 1])
+    d, pulls = pull_direction([2.0, 0, -10.0, 0, 0, 0])  # squeezed much harder than pulled
+    assert not pulls and np.allclose(d, [0, 0, 1])
+    d, pulls = pull_direction([9.0, 0, -10.0, 0, 0, 0])  # about as much: the pull
+    assert pulls and np.allclose(d, [1, 0, 0])
+
+
+def test_plain_shear_pulls_at_45_degrees():
+    d, pulls = pull_direction([0, 0, 0, 0, 0, 5.0])  # xy shear
+    assert pulls and np.allclose(d, np.array([1, 1, 0]) / np.sqrt(2))

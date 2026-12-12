@@ -2,7 +2,9 @@
 FRONT, RIGHT and so on that turns with the view. Clicking one of its 26 spots (a face, an
 edge or a corner) turns the view to look from there; dragging it orbits; the house above it
 goes home (the isometric view). Looking straight at a face, triangles around it step to the
-next face over and two curved arrows turn the view a quarter on the screen.
+next face over and two curved arrows turn the view a quarter on the screen. A compass ring
+lies around its foot: dragging it turns the view around the up axis, and clicking N, E, S or
+W looks from that side (N is the back).
 
 This file draws it and says what's under the mouse (`hit`); the view (viewer.py) does the
 moving, with navigation.py. It's drawn by a renderer of its own, in a square of the window,
@@ -45,8 +47,9 @@ LABEL_WIDTH = 1.42   # for the widest (BOTTOM)
 class Hit:
     """What's under the mouse on the ViewCube: a spot of the cube (`region`, a canonical
     direction like (1, -1, 1) for the front-right-top corner), "home", an arrow ("up",
-    "down", "left", "right"), or a curved arrow ("clockwise", "counterclockwise")."""
-    kind: str                                 # "region", "home", "step" or "roll"
+    "down", "left", "right"), a curved arrow ("clockwise", "counterclockwise"), or the
+    compass ring (`name` "N", "E", "S" or "W" on a letter, "" elsewhere on it)."""
+    kind: str                                 # "region", "home", "step", "roll" or "compass"
     region: tuple[int, int, int] | None = None
     name: str = ""
 
@@ -112,6 +115,44 @@ def label_meshes() -> pv.PolyData:
         placed.points = n * 1.002 + points[:, :1] * right + points[:, 1:2] * up
         meshes.append(placed)
     return pv.merge(meshes)
+
+
+# The compass: a flat ring around the cube's foot, with the letters on it (N at the back).
+COMPASS_INNER, COMPASS_OUTER = 1.3, 1.75
+COMPASS = "#c8cdd5"
+COMPASS_SIDES = {"N": (0, 1, 0), "E": (1, 0, 0), "S": (0, -1, 0), "W": (-1, 0, 0)}
+LETTER_REACH = 25.0  # degrees around a letter that click it
+
+
+def compass_mesh() -> pv.PolyData:
+    """The compass ring, flat at the cube's foot in canonical directions."""
+    return pv.Disc(center=(0.0, 0.0, -1.0), inner=COMPASS_INNER, outer=COMPASS_OUTER, normal=(0.0, 0.0, 1.0),
+                   r_res=1, c_res=72)
+
+
+def compass_letters() -> pv.PolyData:
+    """N, E, S and W on the ring, a hair above it, reading upright from above with the back up."""
+    meshes = []
+    middle = (COMPASS_INNER + COMPASS_OUTER) / 2
+    for letter, side in COMPASS_SIDES.items():
+        text = pv.Text3D(letter, depth=0.0)
+        size = 0.3 / (text.bounds[3] - text.bounds[2])
+        points = (np.asarray(text.points) - np.array(text.center)) * size
+        placed = text.copy()
+        placed.points = np.array(side, dtype=float) * middle + np.column_stack(
+            [points[:, 0], points[:, 1], np.full(len(points), -0.99)])
+        meshes.append(placed)
+    return pv.merge(meshes)
+
+
+def compass_letter(point) -> str:
+    """The letter at a point on the ring (canonical directions), or \"\" between them."""
+    angle = np.degrees(np.arctan2(point[1], point[0]))
+    for letter, side in COMPASS_SIDES.items():
+        off = (angle - np.degrees(np.arctan2(side[1], side[0])) + 180.0) % 360.0 - 180.0
+        if abs(off) <= LETTER_REACH:
+            return letter
+    return ""
 
 
 def _polygon(points) -> pv.PolyData:
@@ -210,10 +251,21 @@ class ViewCube:
         self.outline.SetPickable(False)
         self.renderer.AddActor(self.outline)
 
+        self.compass = pv.Actor(mapper=pv.DataSetMapper(compass_mesh()))
+        self.compass.prop.color = COMPASS
+        self.compass.prop.ambient, self.compass.prop.diffuse, self.compass.prop.specular = 0.78, 0.3, 0.0
+        self.renderer.AddActor(self.compass)
+        self.letters = pv.Actor(mapper=pv.DataSetMapper(compass_letters()))
+        self.letters.prop.color = LABEL
+        self.letters.prop.lighting = False
+        self.letters.SetPickable(False)
+        self.renderer.AddActor(self.letters)
+
         self.picker = vtkCellPicker()
         self.picker.SetTolerance(0.0)
         self.picker.PickFromListOn()
         self.picker.AddPickList(self.cube)
+        self.picker.AddPickList(self.compass)
 
         # The controls: (what they do, their shapes, whether they show only looking at a face).
         self.controls: list[tuple[Hit, list[vtkActor2D], tuple[float, float, float, float], bool]] = []
@@ -252,7 +304,7 @@ class ViewCube:
         self.axes = nav.frame(axes)
         matrix = np.eye(4)
         matrix[:3, :3] = self.axes
-        for actor in (self.cube, self.labels, self.outline):
+        for actor in (self.cube, self.labels, self.outline, self.compass, self.letters):
             actor.user_matrix = matrix
 
     def sync(self, pixel_ratio: float = 1.0) -> None:
@@ -305,6 +357,9 @@ class ViewCube:
             if (always or self.facing is not None) and u0 <= u <= u1 and v0 <= v <= v1:
                 return hit
         if self.picker.Pick(x, y, 0.0, self.renderer) and self.picker.GetCellId() >= 0:
+            if self.picker.GetActor() is self.compass:
+                point = self.axes.T @ np.array(self.picker.GetPickPosition())  # back to canonical
+                return Hit("compass", name=compass_letter(point))
             return Hit("region", nav.regions()[int(self._region[self.picker.GetCellId()])])
         return None
 
@@ -319,5 +374,6 @@ class ViewCube:
             colors[self._region == index] = pv.Color(FACE_HOVER).int_rgb
         self.mesh.cell_data["colors"][:] = colors
         self.mesh.GetCellData().GetArray("colors").Modified()
+        self.compass.prop.color = FACE_HOVER if hit is not None and hit.kind == "compass" else COMPASS
         self._show_controls()
         return True

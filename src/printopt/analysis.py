@@ -44,7 +44,7 @@ from .infill import (
 )
 from .materials import PLA_BASIC, Material
 from .project import LoadCase, Load, Setup, bolt_hold, load_direction, torque_axis
-from .strength import INFILL, MODE_NAMES, failure_index, failure_indexes, index_bounds
+from .strength import INFILL, MODE_NAMES, failure_index, failure_indexes, index_bounds, pull_direction
 from .voxels import VoxelModel, corner_weights, voxel_size_for, voxelize
 
 __all__ = ["AnalysisError", "AnalysisResult", "CaseCheck", "CaseResult", "InfillChoice", "InfillComparison",
@@ -186,6 +186,8 @@ class CaseCheck:
     near: str                 # the feature closest to that spot
     max_move: float           # largest displacement, mm
     draft_holds: float | None = None  # at Fine: what it holds at Draft (see UNSETTLED)
+    pull: np.ndarray | None = None  # (3,) which way the stress pulls hardest at the weakest spot (strength.pull_direction)
+    pulls: bool = True              # False: it mostly pushes there, along `pull`
 
     @property
     def ok(self) -> bool:
@@ -565,10 +567,11 @@ def check(result: AnalysisResult, part: Part, setup: Setup, material: Material =
         around = np.nonzero((model.connectivity == worst).any(axis=1) & result.checked)[0]
         top = around[np.argmax(index[around] * model.fill[around])]
         how = INFILL if result.shell is not None and result.shell[top] < 0.5 else int(mode[top])
+        pull, pulls = pull_direction(case_result.stress[top])
         checks.append(CaseCheck(
             name=case.name, required=required, holds=float(1.0 / nodal[worst]),
             use=100.0 * required * nodal, weakest=points[worst], mode=MODE_NAMES[how],
-            near=result.nearest_feature(part, points[worst]), max_move=moves,
+            near=result.nearest_feature(part, points[worst]), max_move=moves, pull=pull, pulls=pulls,
         ))
     if result.draft is not None:  # at Fine: how much the numbers moved since Draft
         for c, holds in zip(checks, holds_in_directions(result.draft, [up], material)[0]):
@@ -637,7 +640,8 @@ def worst_of(checks: list[CaseCheck]) -> CaseCheck | None:
     for c in checks[1:]:
         use = np.fmax(use, c.use)
     return CaseCheck("All load cases", governing.required, governing.holds, use, governing.weakest,
-                     governing.mode, governing.near, max(c.max_move for c in checks), governing.draft_holds)
+                     governing.mode, governing.near, max(c.max_move for c in checks), governing.draft_holds,
+                     governing.pull, governing.pulls)
 
 
 # ---------------------------------------------------------------- comparing walls and infill

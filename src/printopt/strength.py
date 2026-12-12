@@ -24,6 +24,23 @@ MODE_NAMES = {
 }
 
 
+# The arrow at the weakest spot shows a push only when the push is this much stronger than any
+# pull: in plain shear the two are equal, and the pull is what the layers feel.
+PUSH_WINS = 1.25
+
+
+def pull_direction(stress) -> tuple[np.ndarray, bool]:
+    """Which way a stress (6, in fem.VOIGT order) pulls hardest: the direction of its largest
+    principal stress as a unit vector, and True. Where it mostly pushes (its most squeezed
+    direction is PUSH_WINS times stronger than any pull), that direction and False. The
+    vector's sign doesn't matter (a pull goes both ways); its largest part is made positive."""
+    xx, yy, zz, yz, xz, xy = np.asarray(stress, dtype=float)
+    values, vectors = np.linalg.eigh(np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]))
+    pulls = not (values[0] < 0 and -values[0] > PUSH_WINS * max(values[-1], 0.0))
+    d = vectors[:, -1] if pulls else vectors[:, 0]
+    return (d if d[np.argmax(np.abs(d))] > 0 else -d), pulls
+
+
 def failure_index(stress: np.ndarray, up, material: Material) -> tuple[np.ndarray, np.ndarray]:
     """For stresses (n, 6, in fem.VOIGT order) in a part printed with `up` pointing up:
     the failure index of each, and which way it would fail (ALONG, APART or SLIDING)."""

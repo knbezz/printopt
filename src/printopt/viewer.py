@@ -34,7 +34,7 @@ from . import navigation as nav
 from .geometry import Part
 from .infill import InfillArea, SolidSpots
 from .overlays import layer_lines, layer_note, layer_spacing
-from .viewcube import Hit, ViewCube
+from .viewcube import COMPASS_SIDES, Hit, ViewCube
 
 BASE = np.array([206, 211, 221], dtype=np.uint8)
 HOVER = np.array([255, 190, 80], dtype=np.uint8)
@@ -75,6 +75,27 @@ SPOTS_LAYER, CUBE_LAYER = 1, 2
 ANIMATION_MS = 280      # turning to a view (the ViewCube, the View menu, fitting)
 PIVOT_COLOR = "#22a35a"  # the dot orbiting turns around, as in Fusion
 FARTHEST = 20.0         # zooming out stops this many times the part's size away
+
+
+STRESS_ARROW = 0.16  # the double arrow at the weakest spot, end to end, of the part's diagonal
+LABEL_LIFT = 0.12    # with the arrow, the weakest spot's label floats this far off the surface (of the diagonal)
+
+
+def stress_arrow(point, direction, pulls: bool, size: float, normal=None) -> pv.PolyData:
+    """A double arrow centred on `point` along `direction`, STRESS_ARROW of `size` long: heads
+    out where the stress pulls, in where it pushes. Lifted a little off the surface along
+    `normal`, so it doesn't sink into the part."""
+    d = np.asarray(direction, dtype=float)
+    d = d / np.linalg.norm(d)
+    half = STRESS_ARROW * size / 2.0
+    centre = np.asarray(point, dtype=float) + (0.012 * size * np.asarray(normal) if normal is not None else 0.0)
+    style = dict(scale=half, tip_length=0.38, tip_radius=0.13, shaft_radius=0.045)
+    if pulls:
+        ends = [pv.Arrow(start=centre, direction=d, **style), pv.Arrow(start=centre, direction=-d, **style)]
+    else:
+        ends = [pv.Arrow(start=centre + d * half, direction=-d, **style),
+                pv.Arrow(start=centre - d * half, direction=d, **style)]
+    return ends[0].merge(ends[1])
 
 
 def map_colors(values, held=None) -> np.ndarray:
@@ -125,6 +146,9 @@ class PartView(QWidget):
         self.selected: list[int] = []
         self.hover = -1
         self.axes = np.eye(3)         # which way is up, front and right: see set_axes
+        self.base_axes = np.eye(3)    # the same, before your own front (set_front_here)
+        self._front = np.eye(3)       # your own front: a turn around the up axis, see set_front_here
+        self._home = None             # your own home view (set_home_here): direction and up, canonical
         self.legend = True            # the colors' legend at the side, with results or a colored shape
         self._bed_up = None           # the print direction the bed is shown for, see set_bed
         self._surface = None          # the dataset VTK draws, so colors can be changed in place
@@ -187,6 +211,10 @@ class PartView(QWidget):
     # ------------------------------------------------------------ showing a part
 
     def show_part(self, part: Part) -> None:
+        if part is not self.part:  # your own home and front were for the part before
+            self._home, self._front = None, np.eye(3)
+            self.axes = self.base_axes.copy()
+            self.cube.set_axes(self.axes)
         self.hide_results()
         self.hide_design()
         self.set_spots(None)
@@ -281,10 +309,13 @@ class PartView(QWidget):
         bar.SetVisibility(False)
 
     def show_results(self, values: np.ndarray, weakest=None, label: str = "",
-                     held_areas: pv.PolyData | None = None, held: np.ndarray | None = None) -> None:
+                     held_areas: pv.PolyData | None = None, held: np.ndarray | None = None,
+                     arrow=None) -> None:
         """Color the part by `values` (percent of the allowed strength used, one per
         results_points()) and mark the weakest spot. `held_areas` are drawn in gray on top,
-        exactly; `held` says which of results_points() they cover, for the hover readout."""
+        exactly; `held` says which of results_points() they cover, for the hover readout.
+        `arrow` (a direction and whether it pulls, see strength.pull_direction) draws a double
+        arrow at the weakest spot: which way the stress pulls there, against the layer lines."""
         if self.part is None:
             return
         self.hide_design()
@@ -310,7 +341,7 @@ class PartView(QWidget):
         self._picker.InitializePickList()
         self._picker.AddPickList(self._map_actor)
         self._pick_features = np.asarray(self._map.cell_data["feature"])
-        self._set_marker(weakest, label)
+        self._set_marker(weakest, label, arrow)
         self._update_outline()
         self._shade_layer_lines()
         self.plotter.render()
@@ -404,16 +435,47 @@ class PartView(QWidget):
         nearest = corners[int(np.argmin(np.linalg.norm(self._design.points[corners] - spot, axis=1)))]
         return float(self._design.point_data["use"][nearest])
 
-    def _set_marker(self, point, label: str = "") -> None:
-        self.plotter.remove_actor(["weakest-points", "weakest-labels"], render=False)
+    def _set_marker(self, point, label: str = "", arrow=None) -> None:
+        self.plotter.remove_actor(["weakest-points", "weakest-labels", "weakest-dot", "stress-arrow"], render=False)
         if point is None:
             return
+        point = np.asarray(point, dtype=float)
+        at = point
+        if arrow is not None and self.part is not None:
+            size = float(np.linalg.norm(self.part.size))
+            normal = self._map_normal(point)
+            actor = self.plotter.add_mesh(stress_arrow(point, arrow[0], arrow[1], size, normal), color=INK,
+                                          pickable=False, smooth_shading=True, name="stress-arrow",
+                                          reset_camera=False, render=False)
+            # Drawn over the part, so a hollow (an inside fillet) doesn't swallow it.
+            actor.mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(0.0, -66000.0)
+            self.plotter.add_points(point[None], color=INK, point_size=11, render_points_as_spheres=True,
+                                    pickable=False, name="weakest-dot", reset_camera=False, render=False)
+            if normal is not None:
+                at = point + normal * LABEL_LIFT * size  # off the surface, clear of the arrow
         self.plotter.add_point_labels(
-            np.asarray(point, dtype=float)[None], [label], name="weakest", font_size=13, bold=False,
+            at[None], [label], name="weakest", font_size=13, bold=False,
             text_color=INK, point_color=INK, point_size=11, render_points_as_spheres=True,
-            shape="rounded_rect", shape_color="white", shape_opacity=0.92, margin=5,
+            show_points=at is point, shape="rounded_rect", shape_color="white", shape_opacity=0.92, margin=5,
             always_visible=True, reset_camera=False, render=False,
         )
+
+    def _map_normal(self, point) -> np.ndarray | None:
+        """The stress map's outward normal at its corner nearest `point` (its triangles wind
+        outward, like the part's surface)."""
+        if self._map is None:
+            return None
+        points = np.asarray(self._map.points)
+        nearest = int(np.argmin(np.linalg.norm(points - np.asarray(point, dtype=float), axis=1)))
+        triangles = self._map_triangles[(self._map_triangles == nearest).any(axis=1)]
+        if not len(triangles):
+            return None
+        a, b, c = (points[triangles[:, k]] for k in range(3))
+        n = np.cross(b - a, c - a).sum(axis=0)
+        length = np.linalg.norm(n)
+        if length == 0:
+            return None
+        return n / length
 
     def _update_outline(self) -> None:
         """While the stress map is showing, selected faces get an outline instead of a color."""
@@ -449,7 +511,7 @@ class PartView(QWidget):
         center = (self.part.bbox_min + self.part.bbox_max) / 2
         lowest = float((self.part.mesh.points @ up).min())
         center = center - (center @ up - lowest + 0.003 * size) * up
-        turn = self.axes if axes is None else axes
+        turn = (self.axes if axes is None else axes) @ self._front.T  # the printer's front, not your own
         right = turn @ nav.RIGHT
         if not np.allclose(turn @ nav.TOP, up, atol=1e-6):  # not the printer's axes: any way round
             right = np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))])
@@ -576,8 +638,10 @@ class PartView(QWidget):
         axis ("+Z" or "+Y"), or a turn, like the part's on the printer (output.plate_turn).
         Orbiting, the ViewCube and the View menu go by them. The camera is carried over to
         them, so what was level on the screen stays level and the part seems to turn instead:
-        it tips onto the plate, which stays put while it turns (see _animate)."""
-        turn = nav.frame(axes)
+        it tips onto the plate, which stays put while it turns (see _animate). Your own front
+        (set_front_here) stays on top of them."""
+        self.base_axes = nav.frame(axes)
+        turn = self.base_axes @ self._front
         if np.allclose(turn, self.axes, atol=1e-9):
             return
         start, self.axes = self.axes, turn
@@ -759,8 +823,9 @@ class PartView(QWidget):
                 self.cube.set_hover(None)
             if self._cube_dragged:
                 lx, ly = self._cube_last
-                self._apply_camera(nav.orbit(self._camera(), self._center(), self.axes,
-                                             (x - lx) / ratio, (y - ly) / ratio))
+                level = self._cube_press[1] is not None and self._cube_press[1].kind == "compass"
+                self._apply_camera(nav.orbit(self._camera(), self._center(), self.axes,  # the compass: around up only
+                                             (x - lx) / ratio, 0.0 if level else (y - ly) / ratio))
             self._cube_last = (x, y)
             return
         if self._drag is not None:
@@ -844,12 +909,21 @@ class PartView(QWidget):
         elif hit.kind == "roll":
             _back, up = nav.roll(cam, hit.name == "clockwise")
             self._animate_to(nav.Camera(cam.position, cam.focal, up, cam.parallel_scale))
+        elif hit.kind == "compass" and hit.name:
+            direction = self.axes @ np.asarray(COMPASS_SIDES[hit.name], dtype=float)
+            self._turn_to(direction, nav.view_up(direction, self.axes))
 
     def _cube_menu(self) -> None:
-        """The ViewCube's right-click menu, as in Fusion: home, fit, and how it's drawn."""
+        """The ViewCube's right-click menu, as in Fusion: home, fit, your own home and front,
+        and how it's drawn."""
         menu = QMenu(self)
         menu.addAction("Home", self.view_iso)
         menu.addAction("Fit all", self.fit)
+        menu.addSeparator()
+        menu.addAction("Set current view as Home", self.set_home_here)
+        menu.addAction("Reset Home", self.reset_home).setEnabled(self._home is not None)
+        menu.addAction("Set current view as Front", self.set_front_here).setEnabled(self.can_set_front())
+        menu.addAction("Reset Front", self.reset_front).setEnabled(not np.allclose(self._front, np.eye(3)))
         menu.addSeparator()
         group = QActionGroup(menu)
         for text, orthographic in (("Perspective", False), ("Orthographic", True)):
@@ -1001,7 +1075,10 @@ class PartView(QWidget):
         self._animate_to(self._fitted(-cam.direction, cam.up))
 
     def _set_view(self, name: str, animate: bool = True):
-        target = self._fitted(*nav.standard_view(name, self.axes))
+        if name == "iso" and self._home is not None:  # your own home
+            target = self._fitted(self.axes @ self._home[0], self.axes @ self._home[1])
+        else:
+            target = self._fitted(*nav.standard_view(name, self.axes))
         if animate:
             self._animate_to(target)
         else:
@@ -1010,6 +1087,53 @@ class PartView(QWidget):
 
     def view_iso(self):
         self._set_view("iso")
+
+    # ------------------------------------------------------------ your own home and front
+
+    def set_home_here(self) -> None:
+        """Home (the house, the menu's Home) looks from where the view looks now, fitted, as in
+        Fusion. It's kept against the view's axes, so on the plate it's the same view of the
+        plate, and it lasts until another part is shown."""
+        cam = self._camera()
+        self._home = (self.axes.T @ -cam.direction, self.axes.T @ cam.up)
+
+    def reset_home(self) -> None:
+        """Home is the isometric view again."""
+        self._home = None
+
+    def can_set_front(self) -> bool:
+        """Whether the view looks from the side enough to be the front: not straight down or up."""
+        d = -self._camera().direction
+        return abs(float(d @ (self.base_axes @ nav.TOP))) < 0.98
+
+    def set_front_here(self) -> None:
+        """The side the view looks from now becomes the front, as in Fusion: the ViewCube's
+        FRONT turns to it (around the up axis, so TOP stays the top), and its views, the
+        compass and orbiting go by that. The view itself doesn't move. It lasts until another
+        part is shown."""
+        if not self.can_set_front():
+            return
+        local = self.base_axes.T @ -self._camera().direction
+        angle = math.atan2(local[0], -local[1])  # turns FRONT (0, -1, 0) to the view's side
+        c, s = math.cos(angle), math.sin(angle)
+        self._use_front(np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]))
+
+    def reset_front(self) -> None:
+        """The model's own front again."""
+        self._use_front(np.eye(3))
+
+    def _use_front(self, front: np.ndarray) -> None:
+        self._stop_animation()
+        if self._home is not None:  # home stays the same view of the part
+            world = (self.axes @ self._home[0], self.axes @ self._home[1])
+        self._front = front
+        self.axes = self.base_axes @ front
+        if self._home is not None:
+            self._home = (self.axes.T @ world[0], self.axes.T @ world[1])
+        self.cube.set_axes(self.axes)
+        if self._bed_up is not None:
+            self._draw_bed(self._bed_up)
+        self.plotter.render()
 
     def home(self) -> None:
         """Go straight to the iso view, without turning, as when a part is shown."""
