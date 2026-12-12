@@ -363,7 +363,7 @@ def test_analyzing_again_from_a_stiffer_part_comes_out_the_same(bracket, resting
 def test_lifting_off_everything_it_rests_against_is_an_error(bracket):
     lift = Load("force", [flat(bracket, [0, 0, 1], z=5.0)], amount=1, unit="kg", direction="+Z")
     setup = Setup(supports=[Support("rests", [flat(bracket, [0, 0, -1])])], cases=[LoadCase("Lift", [lift])])
-    with pytest.raises(AnalysisError, match="lifts off"):
+    with pytest.raises(AnalysisError, match="nothing holds the part against the load"):
         run_analysis(bracket, setup)
 
 

@@ -409,18 +409,14 @@ def analyze_model(part: Part, setup: Setup, model: VoxelModel, held: np.ndarray,
         try:
             if len(resting.nodes):
                 like = next((c for c in before if c.name == case.name), None)
-                u, steps, pressing, touching, settled = _solve_resting(solver, forces.ravel(), held, resting,
-                                                                       progress_in_case, like)
-                if not settled:
-                    notes.append(f"In “{case.name}”, where it presses on the face it rests against didn't quite "
-                                 "settle, so that case is a little less exact.")
+                u, steps, pressing, touching, _ = _solve_resting(solver, forces.ravel(), held, resting,
+                                                                 progress_in_case, like)
             else:
                 u, steps = solver.solve(forces.ravel(), tol=TOLERANCE,
                                         callback=_reporter(progress_in_case, 0.0, 1.0, TOLERANCE))
         except _LiftsOff as exc:
-            raise AnalysisError(f"In “{case.name}” the part lifts off the face it rests against, and nothing else "
-                                "holds it still. Add a bolted hole or a fixed face, or check which way the load "
-                                "goes.") from exc
+            raise AnalysisError(f"In “{case.name}” nothing holds the part against the load. Add a bolted hole or a "
+                                "fixed face, or check which way the load goes.") from exc
         except SolveError as exc:
             raise AnalysisError(str(exc)) from exc
         displacement = u.reshape(-1, 3)

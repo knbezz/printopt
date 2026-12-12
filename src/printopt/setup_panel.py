@@ -60,8 +60,7 @@ ADD_BUTTONS = [
     ("Supports", [
         ("fixed", "Fixed", "Holds these faces completely still, as if glued or clamped."),
         ("bolted", "Bolted hole", "Holds the part at these holes and under the bolt heads."),
-        ("rests", "Rests against", "The part sits against a wall, shelf or table here. It presses on it but "
-                                   "can't pull on it, so where it would pull away, it lifts off."),
+        ("rests", "Rests against", "The part sits against a wall, shelf or table here."),
     ]),
     ("Loads", [
         ("force", "Force", "A push or pull spread evenly over these faces."),
@@ -452,8 +451,8 @@ class SetupPanel(QWidget):
             if item.kind == "fixed":
                 form.addRow(self._note("Can't move at all, as if glued or clamped."))
             elif item.kind == "rests":
-                form.addRow(self._note("Held where the part presses on it, without sliding. Where it would pull "
-                                       "away, it lifts off."))
+                form.addRow(self._note("The part sits against this, like a wall, shelf or table. Bolted holes "
+                                       "that end on it clamp the part here."))
             else:
                 form.addRow(self._note(self._bolt_note(item)))
                 form.addRow(self._check("Leave room for the bolt head and a hex key", item, "tool_access"))

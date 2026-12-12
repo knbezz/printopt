@@ -52,7 +52,7 @@ Or open the sample project, which has supports, loads and two load cases set up:
 ### Setting up a part
 
 1. Select faces, then click a button under **Add from selection**. Hover a grayed-out button to see why it can't be used.
-   - **Supports:** Fixed (glued or clamped), Bolted hole, or Rests against: a face that sits against a wall, shelf or table. It presses on it but can't pull on it, so where a load would pull it away, it lifts off. Mark the face the part is bolted against this way, and the bolts clamp it there, held under the bolt heads like a real mount. Without it, bolted holes are held rigidly at both ends, and a tip at the bottom of the panel says so.
+   - **Supports:** Fixed (glued or clamped), Bolted hole, or Rests against: a face that sits against a wall, shelf or table. Mark the face the part is bolted against this way, and the bolts clamp it there, held under the bolt heads like a real mount. Without it, bolted holes are held rigidly at both ends, and a tip at the bottom of the panel says so.
    - **Loads:** Force (spread over the faces), Bolt load (one hole) or Torque (one hole, pin or flat face). Enter kg or N; torque in N·m or as kg on a lever.
    - **Surfaces:** Smooth (no supports may touch it), Keep-in (material the optimizer must keep) or Infill area: the part near these faces prints with its own walls and infill. Set how deep it reaches into the part (5 mm to start), its walls (1–10) and its infill (10–100%). It only counts when the part is printed with walls and infill (see the Print tab), and then the analysis, Compare walls and infill and the 3MF all use it.
 2. Click an item in the **Setup** list to edit it or delete it (Delete key). Its faces get selected in the 3D view.
