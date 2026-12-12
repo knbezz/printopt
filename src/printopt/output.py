@@ -1,23 +1,13 @@
-"""The optimized shape as a finished part, ready for the slicer. Lengths in mm.
+"""The part ready for the slicer, and the files for it. Lengths in mm.
 
-1. The optimizer's voxels (solid or empty) become a smooth surface: blurred a little, then
-   marching cubes (the standard way to draw the surface where values cross one half) on a
-   grid twice as fine as the voxels, then evened out.
-2. Where the shape is solid at the part's outside, that surface is let out past it, and the
-   original part trims it (an intersection, done by manifold3d). So every face the optimizer
-   didn't carve comes back exactly as the CAD file has it: bolt holes round, the bed face flat.
-   Only the carved surfaces are new. This works because the optimizer only removes plastic.
-3. The result is checked: closed (manifold3d guarantees that), in one piece, and for spots
-   thinner than a printable strut or gaps narrower than a printable gap.
-4. It's written as 3MF or STL, turned to its print direction and placed on the print bed.
+1. The part is meshed finely from its CAD faces (part_as_is), closed (manifold3d checks it).
+2. It's written as 3MF or STL, turned to its print direction and placed on the print bed.
    The 3MF also carries Bambu Studio's own extras: the walls and infill to print it with,
-   and support blockers painted on the faces that must come out smooth.
-
-The part as it is, unchanged, can be written the same way (part_as_is).
+   solid spots and your own infill areas as modifiers, and support blockers painted on the
+   faces that must come out smooth.
 
 Every triangle remembers which of the part's CAD faces it lies on (manifold3d keeps a face
-id with each triangle, through the trimming too), so the smooth faces can be found again
-in the finished shape.
+id with each triangle), so the smooth faces can be found again.
 """
 
 from __future__ import annotations
@@ -41,16 +31,8 @@ from .geometry import Part, print_mesh
 from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, TOP_LAYERS, InfillArea, InfillOption, SolidSpots
 from .voxels import VoxelModel
 
-BAND = 3          # voxels: how far past the part's outside the shape is let out where it's solid there
-BLUR = 1.0        # voxels: how much the voxels are blurred before drawing the surface (takes off the stair steps)
-SMOOTHING = 40    # rounds of Taubin smoothing (evens out the surface without shrinking it)
-SIMPLIFY = 0.01   # mm: the smooth surface may move this much when it's redone with fewer triangles
-ISO = 0.5 - 1.234e-5  # draw the surface here: just off one half, which would put points right on grid corners
-SMALLEST_SPOT = 2.0   # mm^2: thin spots or narrow gaps smaller than this aren't worth a warning
-FACING = 30.0     # degrees: a wall's far side faces back within this (a sharper edge counts as thin too)
 PLATE = 256.0     # mm: the Bambu Lab P1S plate is 256 x 256, and it prints 256 high
 SPINS = np.radians(np.arange(0.0, 90.0, 0.5))  # turns on the plate tried when a part doesn't fit straight
-MAX_ANCHORS = 256  # points used to tell which pieces a support holds
 SPOT_SIMPLIFY = 0.05  # mm: a solid spot's surface may move this much when it's redone with fewer triangles
 # An infill area's shape is drawn on a grid a quarter of its depth apart, within these (mm),
 # and with at most AREA_POINTS points.
@@ -59,19 +41,16 @@ AREA_POINTS = 3_000_000
 
 
 class ShapeError(Exception):
-    """The finished shape couldn't be made; the message says why."""
+    """A shape (a spot, an infill area) couldn't be made; the message says why."""
 
 
 @dataclass
 class FinishedShape:
     points: np.ndarray        # (n, 3) in the part's own position
     triangles: np.ndarray     # (m, 3), counter-clockwise seen from outside
-    carved: np.ndarray        # (m,) True for triangles of the carved surfaces, False for the part's own faces
     volume: float             # mm^3
-    notes: list[str] = field(default_factory=list)
     solid: object = field(default=None, repr=False)  # the same as a manifold3d.Manifold
-    # (m,) the CAD face each triangle lies on (an index into Part.faces), -1 on the carved
-    # surfaces. None when not known.
+    # (m,) the CAD face each triangle lies on (an index into Part.faces). None when not known.
     faces: np.ndarray | None = field(default=None, repr=False)
 
     def manifold(self) -> manifold3d.Manifold:
@@ -142,104 +121,14 @@ def part_solid(part: Part) -> manifold3d.Manifold:
 
 
 def part_as_is(part: Part, solid: manifold3d.Manifold | None = None) -> FinishedShape:
-    """The part unchanged, ready to export: its CAD faces finely meshed, nothing carved.
+    """The part unchanged, ready to export: its CAD faces finely meshed.
     `solid` is part_solid(part), if known."""
     solid = part_solid(part) if solid is None else solid
     mesh = solid.to_mesh64()
     points = np.asarray(mesh.vert_properties)[:, :3].copy()
     triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
-    return FinishedShape(points, triangles, np.zeros(len(triangles), dtype=bool), float(solid.volume()), solid=solid,
+    return FinishedShape(points, triangles, float(solid.volume()), solid=solid,
                          faces=faces_of(mesh))
-
-
-def design_field(model: VoxelModel, solid: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-    """Values on a grid twice as fine as the voxels whose half-way surface is the smooth
-    shape. Returns the values, the position of the first grid point and the spacing.
-
-    Inside the part: 1 for solid voxels, 0 for carved ones. Just outside it, each voxel
-    copies the nearest one inside, so the shape carries on through the part's surface (a
-    solid area past it, a carved opening straight out) until the part trims it."""
-    pad = BAND + 3
-    inside = np.zeros(np.array(model.shape) + 2 * pad, dtype=bool)
-    index = tuple(model.elements.T + pad)
-    inside[index] = True
-    labels = np.zeros(inside.shape, dtype=np.float32)
-    labels[index] = solid
-    distance, nearest = ndimage.distance_transform_edt(~inside, return_indices=True)
-    near = ~inside & (distance <= BAND)
-    labels[near] = labels[tuple(n[near] for n in nearest)]
-    values = _refine(ndimage.gaussian_filter(labels, BLUR))
-    return values, model.origin + (0.5 - pad) * model.h, model.h / 2
-
-
-def _refine(values: np.ndarray) -> np.ndarray:
-    """A grid twice as fine (in-between points averaged), one axis at a time."""
-    for axis in range(values.ndim):
-        a = np.moveaxis(values, axis, 0)
-        out = np.empty((2 * a.shape[0] - 1, *a.shape[1:]), dtype=a.dtype)
-        out[0::2] = a
-        out[1::2] = 0.5 * (a[:-1] + a[1:])
-        values = np.moveaxis(out, 0, axis)
-    return values
-
-
-def smooth_shape(model: VoxelModel, solid: np.ndarray) -> manifold3d.Manifold:
-    """The voxel shape as a smooth closed surface, let out past the part where it's solid
-    there (see design_field)."""
-    values, origin, spacing = design_field(model, solid)
-    grid = pv.ImageData(dimensions=values.shape, spacing=(spacing,) * 3, origin=origin)
-    grid.point_data["v"] = values.ravel(order="F")
-    surface = grid.contour([ISO], scalars="v", method="flying_edges")
-    if surface.n_cells == 0:
-        raise ShapeError("The optimized shape is empty.")
-    surface = surface.smooth_taubin(n_iter=SMOOTHING, pass_band=0.1)
-    triangles = surface.faces.reshape(-1, 4)[:, 1:]
-    shape = solid_of(np.asarray(surface.points), triangles, merge=False)  # its points are shared already
-    return shape.simplify(SIMPLIFY)
-
-
-def finished_shape(part: Part, model: VoxelModel, solid: np.ndarray, part_shape=None,
-                   anchors: np.ndarray | None = None) -> FinishedShape:
-    """The voxel shape `solid` (one value per voxel of `model`, which covers the whole part)
-    smoothed and trimmed by the original part. `part_shape` is part_solid(part), if known.
-
-    `anchors` are points the supports hold (inside the shape). Should smoothing cut a bit
-    loose, pieces without any of them are left out."""
-    original = part_solid(part) if part_shape is None else part_shape
-    smooth = smooth_shape(model, solid).as_original()
-    trimmed = original ^ smooth
-    if trimmed.status() != manifold3d.Error.NoError:
-        raise ShapeError(f"Trimming the shape with the part failed ({trimmed.status().name}).")
-    if trimmed.is_empty():
-        raise ShapeError("Nothing is left of the shape after trimming it with the part.")
-    notes = []
-    pieces = trimmed.decompose()
-    if len(pieces) > 1 and anchors is not None and len(anchors):
-        anchors = np.asarray(anchors, dtype=np.float64)
-        if len(anchors) > MAX_ANCHORS:
-            anchors = anchors[np.linspace(0, len(anchors) - 1, MAX_ANCHORS).astype(int)]
-        held = [piece for piece in pieces if np.any(np.asarray(piece.winding_number(anchors)) != 0)]
-        if held and len(held) < len(pieces):
-            lost = 1.0 - sum(piece.volume() for piece in held) / trimmed.volume()
-            count = len(pieces) - len(held)
-            notes.append(f"Smoothing cut {'a bit' if count == 1 else f'{count} bits'} loose that no support holds "
-                         f"({_share(lost)} of the plastic), so {'it was' if count == 1 else 'they were'} left out.")
-            trimmed = manifold3d.Manifold.batch_boolean(held, manifold3d.OpType.Add)
-    mesh = trimmed.to_mesh64()
-    points = np.asarray(mesh.vert_properties)[:, :3].copy()
-    triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
-    carved = np.zeros(len(triangles), dtype=bool)
-    runs, ids = np.asarray(mesh.run_index) // 3, np.asarray(mesh.run_original_id)
-    for start, end, source in zip(runs[:-1], runs[1:], ids):
-        carved[start:end] = source == smooth.original_id()
-    faces = faces_of(mesh)
-    if faces is not None:
-        faces = np.where(carved, -1, faces)  # the smooth surface's own face numbers mean nothing
-    return FinishedShape(points, triangles, carved, float(trimmed.volume()), notes, trimmed, faces)
-
-
-def _share(share: float) -> str:
-    return f"{share * 100:.0f}%" if share >= 0.01 else "under 1%"
 
 
 def spot_blobs(model: VoxelModel, core: np.ndarray, margin: float, part_shape=None, density: float = 1.0) -> SolidSpots:
@@ -322,94 +211,6 @@ def infill_areas(part: Part, setup) -> list[InfillArea]:
             raise ShapeError(f"The infill area on {names} couldn't be made: {exc}") from exc
         areas.append(InfillArea(points, triangles, zone.walls, zone.percent / 100.0))
     return areas
-
-
-# ---------------------------------------------------------------- checking it
-
-@dataclass
-class Spot:
-    point: np.ndarray   # where it's thinnest, mm, in the part's own position
-    size: float         # mm: the thinnest strut or narrowest gap measured there
-    area: float         # mm^2 of surface the spot covers
-
-
-def thin_spots(shape: FinishedShape, strut: float, gap: float,
-               smallest: float = SMALLEST_SPOT) -> tuple[list[Spot], list[Spot]]:
-    """Where the carved surfaces came out thinner than `strut`, and where they leave gaps
-    narrower than `gap`, biggest spot first.
-
-    From every point of a carved surface a ray goes straight into the plastic: coming out
-    the other side within `strut`, through a surface that faces back the other way (within
-    FACING), means a wall or strut too thin there. Another goes straight out: hitting
-    plastic again within `gap`, on a surface that faces back, means a gap that may close up
-    when printed. Edges where two surfaces meet at a wider angle are left alone: their tip
-    is thin, but that's just an edge. Such points that are next to each other, or across
-    the same wall or gap, make one spot; spots under `smallest` mm^2 are left out. Faces the
-    optimizer didn't carve aren't measured from, so thin walls the part already had don't
-    count."""
-    solid = shape.manifold()
-    points, triangles = shape.points, shape.triangles
-    normals = vertex_normals(points, triangles)
-    start = np.unique(triangles[shape.carved])
-    thin = np.full(len(points), np.inf)
-    narrow = np.full(len(points), np.inf)
-    nudge = 1e-3  # mm: start just off the surface, so the ray doesn't hit its own triangles
-    facing = -np.cos(np.radians(FACING))
-    p, n = points[start], normals[start]
-    rays = zip(start, n.tolist(), (p - nudge * n).tolist(), (p - strut * n).tolist(), (p + nudge * n).tolist(),
-               (p + gap * n).tolist())
-    for i, normal, inner, deep, outer, far in rays:
-        hits = solid.ray_cast(inner, deep)
-        if hits and hits[0].crossing < 0 and np.dot(hits[0].normal, normal) < facing:  # out the far side
-            thin[i] = nudge + hits[0].distance * (strut - nudge)
-        hits = solid.ray_cast(outer, far)
-        if hits and hits[0].crossing > 0 and np.dot(hits[0].normal, normal) < facing:  # into plastic facing back
-            narrow[i] = nudge + hits[0].distance * (gap - nudge)
-    return _spots(points, triangles, thin, strut, smallest), _spots(points, triangles, narrow, gap, smallest)
-
-
-def vertex_normals(points: np.ndarray, triangles: np.ndarray) -> np.ndarray:
-    """Outward normals at the points: the faces around each, weighted by the angle they make
-    there (so at an edge between a big face and small ones, the normal still splits the
-    angle between them)."""
-    corners = points[triangles]
-    face = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    face /= np.maximum(np.linalg.norm(face, axis=1, keepdims=True), 1e-30)
-    normals = np.zeros_like(points)
-    for k in range(3):
-        u = corners[:, (k + 1) % 3] - corners[:, k]
-        v = corners[:, (k + 2) % 3] - corners[:, k]
-        angle = np.arctan2(np.linalg.norm(np.cross(u, v), axis=1), np.einsum("ij,ij->i", u, v))
-        np.add.at(normals, triangles[:, k], face * angle[:, None])
-    return normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
-
-
-def _spots(points: np.ndarray, triangles: np.ndarray, size: np.ndarray, across: float,
-           smallest: float) -> list[Spot]:
-    """Points with a finite `size` grouped into spots: neighbours on the surface, and points
-    within `across` of each other (the two sides of one wall or gap)."""
-    bad = np.isfinite(size)
-    if not bad.any():
-        return []
-    corners = points[triangles]
-    area = np.zeros(len(points))
-    third = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 6.0
-    for k in range(3):
-        np.add.at(area, triangles[:, k], third)
-    edges = triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
-    edges = edges[bad[edges[:, 0]] & bad[edges[:, 1]]]
-    flagged = np.nonzero(bad)[0]
-    near = flagged[cKDTree(points[flagged]).query_pairs(across, output_type="ndarray").reshape(-1, 2)]
-    edges = np.vstack([edges, near])
-    graph = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(len(points),) * 2)
-    _, label = connected_components(graph, directed=False)
-    members = np.nonzero(bad)[0]
-    _, group = np.unique(label[members], return_inverse=True)
-    totals = np.bincount(group, weights=area[members])
-    order = np.lexsort((size[members], group))       # by group, thinnest first
-    first = order[np.r_[0, np.nonzero(np.diff(group[order]))[0] + 1]]  # each group's thinnest point
-    spots = [Spot(points[members[i]].copy(), float(size[members[i]]), float(totals[group[i]])) for i in first]
-    return sorted((s for s in spots if s.area >= smallest), key=lambda s: -s.area)
 
 
 # ---------------------------------------------------------------- the file for the slicer

@@ -8,9 +8,8 @@ part of the error, which conjugate gradients alone would take thousands of steps
 The voxels are 8-node bricks with Wilson's extra bending modes, so they don't come out too
 stiff when a wall is only 2 or 3 voxels thick.
 
-The optimizer solves the same voxels over and over with new stiffnesses: `update_scale`
-redoes only the numbers, not the bookkeeping of which voxels and corners exist (and so does
-comparing walls and infill). Likewise `update_fixed` for new held corners, which the
+Comparing walls and infill solves the same voxels again with new stiffnesses: `update_scale`
+redoes only the numbers, not the bookkeeping of which voxels and corners exist. Likewise `update_fixed` for new held corners, which the
 analysis needs for faces the part rests against. The inner loop runs as compiled code on
 all CPU cores (Numba).
 """
@@ -44,7 +43,7 @@ VOIGT = ("xx", "yy", "zz", "yz", "xz", "xy")
 
 _CHUNK = 4096  # elements per batch when building coarse levels, to keep memory use down
 _BLOCK = 256   # elements per task in the compiled loops
-# Two threads (an analysis and an optimization, say) mustn't run the compiled loops at the
+# Two threads (two analyses, say) mustn't run the compiled loops at the
 # same moment: the grids share scratch space, and on some PCs Numba's thread pool can't do it.
 _KERNEL_LOCK = threading.Lock()
 
@@ -373,7 +372,7 @@ def _galerkin_products(Ke: np.ndarray, T: np.ndarray) -> np.ndarray:
 class _Coarsening:
     """How one grid maps to the next coarser one (voxels twice the size): which coarse voxel
     each fine voxel sits in, and the interpolation between their corners. That depends only
-    on which voxels exist, so the optimizer works it out once and only redoes the numbers.
+    on which voxels exist, so it's worked out once and new stiffnesses only redo the numbers.
 
     The coarse element matrices are the fine ones seen through the interpolation (the
     Galerkin product), so the coarse grid feels exactly as stiff as the fine one, holes and all.
@@ -532,7 +531,7 @@ class ElasticSolver:
             self._links.append(link)
         for level in self.levels[:-1]:
             # Damped Jacobi smoothing; 4 / (3 lambda_max) damps the rough error well. The
-            # optimizer's stiffness changes hardly move lambda_max, so it's worked out once.
+            # stiffness changes (walls and infill) hardly move lambda_max, so it's worked out once.
             level.omega = 4.0 / (3.0 * 1.1 * level.largest_eigenvalue())
 
         self._finish_coarsest()

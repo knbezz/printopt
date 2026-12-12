@@ -55,7 +55,6 @@ USE_TITLE = "Strength used"
 INK = "#191919"
 INK_SECONDARY = "#666666"
 BED_COLOR = "#8d96a5"
-GHOST_COLOR = "#8d96a5"  # the original part, faintly behind an optimized shape
 # Solid spots (infill.SolidSpots) are inside the part, so they're drawn over it, see-through:
 # amber, which stands out from the blues of the stress map and the gray part; fainter where
 # they're less dense. Your own infill areas likewise, in their faces' color (overlays.ROLE_COLORS).
@@ -122,7 +121,6 @@ class PartView(QWidget):
     selectionChanged = Signal(list)  # feature indices
     hoverChanged = Signal(int)       # feature index, -1 when nothing is under the mouse
     valueHovered = Signal(float)     # stress map value under the mouse; NaN where it isn't checked
-    designHovered = Signal(float)    # the same on an optimized shape; -1 when the mouse is off it
     cameraMoved = Signal()           # the camera moved, whatever moved it (see camera())
 
     def __init__(self, parent=None):
@@ -161,8 +159,6 @@ class PartView(QWidget):
         self.showing_results = False
         self._held = None             # which map points a support holds
         self._pick_features = None    # feature index of every triangle of what's picked from
-        self._design = None           # the optimized shape VTK draws, while it shows
-        self.showing_design = False
         self._map_tree = None         # for finding the stress map's values under the layer lines
         self._layers = None           # the layer lines VTK draws, while they show
         self._layers_up = None        # the print direction they're drawn for
@@ -216,10 +212,8 @@ class PartView(QWidget):
             self.axes = self.base_axes.copy()
             self.cube.set_axes(self.axes)
         self.hide_results()
-        self.hide_design()
         self.set_spots(None)
         self._clear_layer_lines()
-        self.plotter.remove_actor("ghost", render=False)
         self.set_bed(None)
         if self._map_actor is not None:
             self.plotter.remove_actor(self._map_actor, render=False)  # its scalar bar goes with it
@@ -318,7 +312,6 @@ class PartView(QWidget):
         arrow at the weakest spot: which way the stress pulls there, against the layer lines."""
         if self.part is None:
             return
-        self.hide_design()
         self._ensure_map()
         values = np.asarray(values, dtype=float)
         if values.shape != (self._map.n_points,):
@@ -362,78 +355,10 @@ class PartView(QWidget):
         self._shade_layer_lines()
         self.plotter.render()
 
-    # ------------------------------------------------------------ optimized shapes
-
-    def show_design(self, surface: pv.PolyData, values: np.ndarray | None = None, weakest=None,
-                    label: str = "", ghost: bool = True, sharp: bool = False) -> None:
-        """Show a shape from the optimizer in place of the part: plain while it forms, or
-        colored like the stress map by `values` (one per surface point), with the weakest
-        spot marked. With `ghost`, the original part shows through faintly. With `sharp`,
-        edges sharper than 30 degrees stay sharp (a finished shape keeps the part's edges)
-        instead of being shaded round."""
-        if self.part is None:
-            return
-        self.hide_results()
-        self._clear_layer_lines()  # they're on the part, not on this shape
-        self._ensure_map()  # its scalar bar is shared
-        colored = values is not None
-        if colored:
-            surface.point_data["use"] = np.asarray(values, dtype=float)
-            style = dict(scalars="use", cmap=USE_COLORS, clim=(0.0, 100.0), above_color=TOO_WEAK,
-                         nan_color=NOT_CHECKED, ambient=0.5, diffuse=0.55, specular=0.0)
-        else:
-            style = dict(color=BASE / 255.0, ambient=0.28, diffuse=0.75, specular=0.15)
-        actor = self.plotter.add_mesh(surface, smooth_shading=True, split_sharp_edges=sharp, show_scalar_bar=False,
-                                      name="design", reset_camera=False, render=False, **style)
-        self._design = actor.mapper.dataset if colored else None
-        if self.plotter.renderer.actors.get("ghost") is None:
-            self.plotter.add_mesh(self._part_surface(), color=GHOST_COLOR, opacity=0.13, smooth_shading=True,
-                                  lighting=True, pickable=False, name="ghost", reset_camera=False, render=False)
-        self.plotter.renderer.actors["ghost"].SetVisibility(ghost)
-        self.plotter.scalar_bars[USE_TITLE].SetVisibility(colored and self.legend)
-        self._part_actor.SetVisibility(False)
-        self._set_actor_visible("edges", False)
-        self._picker.InitializePickList()
-        self._picker.AddPickList(actor)
-        self._pick_features = None
-        self.showing_design = True
-        self._set_hover(-1)
-        self._set_marker(weakest, label)
-        self.plotter.render()
-
-    def hide_design(self) -> None:
-        if not self.showing_design:
-            return
-        self.showing_design = False
-        self._design = None
-        self.plotter.remove_actor("design", render=False)
-        self._set_actor_visible("ghost", False)
-        self.plotter.scalar_bars[USE_TITLE].SetVisibility(False)
-        self._part_actor.SetVisibility(True)
-        self._set_actor_visible("edges", True)
-        self._picker.InitializePickList()
-        self._picker.AddPickList(self._part_actor)
-        self._pick_features = self._feature_of_cell
-        self._set_marker(None)
-        self.plotter.render()
-
     def _set_actor_visible(self, name: str, visible: bool) -> None:
         actor = self.plotter.renderer.actors.get(name)
         if actor is not None:
             actor.SetVisibility(visible)
-
-    def _design_value_at(self, x: int, y: int) -> float:
-        """Value on the optimized shape under a window pixel (NaN where it isn't checked), or
-        -1 off the shape."""
-        if self._design is None or not self._picker.Pick(x, y, 0, self.plotter.renderer):
-            return -1.0
-        cell = self._picker.GetCellId()
-        if cell < 0:
-            return -1.0
-        corners = self._design.get_cell(cell).point_ids
-        spot = np.asarray(self._picker.GetPickPosition())
-        nearest = corners[int(np.argmin(np.linalg.norm(self._design.points[corners] - spot, axis=1)))]
-        return float(self._design.point_data["use"][nearest])
 
     def _set_marker(self, point, label: str = "", arrow=None) -> None:
         self.plotter.remove_actor(["weakest-points", "weakest-labels", "weakest-dot", "stress-arrow"], render=False)
@@ -741,8 +666,8 @@ class PartView(QWidget):
             return
         (x0, y0), (x, y) = self._press_pos, obj.GetEventPosition()
         self._press_pos = None
-        if abs(x - x0) > CLICK_SLOP or abs(y - y0) > CLICK_SLOP or self.showing_design:
-            return  # a drag, not a click; or an optimized shape, which has no faces to pick
+        if abs(x - x0) > CLICK_SLOP or abs(y - y0) > CLICK_SLOP:
+            return  # a drag, not a click
         self.click_feature(self.feature_at(x, y), add=bool(obj.GetControlKey()))
 
     def _on_middle_press(self, obj, _event):
@@ -868,10 +793,6 @@ class PartView(QWidget):
     def _update_hover(self):
         if self._hover_pos is None:
             return
-        if self.showing_design:
-            if self._design is not None:
-                self.designHovered.emit(self._design_value_at(*self._hover_pos))
-            return
         feature = self.feature_at(*self._hover_pos)
         self._set_hover(feature)
         if feature >= 0 and self.showing_results:
@@ -883,8 +804,6 @@ class PartView(QWidget):
             self.plotter.setCursor(Qt.CursorShape.ArrowCursor)
             self.plotter.render()
         self._set_hover(-1)
-        if self._design is not None:
-            self.designHovered.emit(-1.0)
 
     def _disable_vtk_keys(self):
         """VTK's built-in letter keys (q quits, 3 toggles stereo, w wireframe...) would surprise people."""
@@ -990,7 +909,7 @@ class PartView(QWidget):
         return self._camera().focal
 
     def _point_under(self, x: float, y: float) -> np.ndarray | None:
-        """The point on whatever's shown (the part, the results, an optimized shape) under the
+        """The point on whatever's shown (the part or the results) under the
         window's pixel (x, y), or None over empty space."""
         picker = self._point_picker
         if picker.Pick(x, y, 0.0, self.plotter.renderer) and picker.GetCellId() >= 0:

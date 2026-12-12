@@ -68,8 +68,7 @@ ADD_BUTTONS = [
         ("torque", "Torque", "A twist around this hole's axis, or around a flat face's normal."),
     ]),
     ("Surfaces", [
-        ("smooth", "Smooth", "Must come out smooth: no supports touch these faces, and they stay as they are."),
-        ("keep_in", "Keep-in", "The optimizer can't remove material under these faces."),
+        ("smooth", "Smooth", "Must come out smooth: no supports touch these faces."),
         ("infill", "Infill area", "Prints the part near these faces with its own walls and infill, when it's "
                                   "printed with walls and infill: more where it needs it, or less where it doesn't."),
     ]),
@@ -455,7 +454,6 @@ class SetupPanel(QWidget):
                                        "that end on it clamp the part here."))
             else:
                 form.addRow(self._note(self._bolt_note(item)))
-                form.addRow(self._check("Leave room for the bolt head and a hex key", item, "tool_access"))
         elif category == "load":
             self.editor_box.setTitle(LOAD_KINDS[item.kind])
             if item.kind == "torque":
@@ -468,15 +466,13 @@ class SetupPanel(QWidget):
                 directions = FORCE_DIRECTIONS if item.kind == "force" else BOLT_DIRECTIONS
                 form.addRow("Direction", self._choice(item, "direction", directions,
                                                       lambda d: direction_label(d, item, self.part)))
-                if item.kind == "bolt":
-                    form.addRow(self._check("Leave room for the bolt head and a hex key", item, "tool_access"))
             self._total = QLabel()
             form.addRow("Total", self._total)
             self._refresh_total(item)
         else:
             self.editor_box.setTitle(ZONE_KINDS[item.kind])
             if item.kind == "smooth":
-                form.addRow(self._note("No supports will touch these faces, and the optimizer leaves them as they are."))
+                form.addRow(self._note("No supports will touch these faces."))
             elif item.kind == "infill":
                 form.addRow(self._note("The part within this far of these faces prints with its own walls and "
                                        "infill. More walls than the rest of the part make it a walled island "

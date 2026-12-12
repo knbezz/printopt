@@ -48,7 +48,6 @@ def test_steps_are_named_for_what_they_change():
     assert describe([("cases",)]) == "load cases" and describe([("cases", 0, "shock")]) == "load cases"
     assert describe([("print_up",)]) == "print direction" and describe([("zones",)]) == "surfaces"
     assert describe([("infill",), ("custom_infill",), ("solid_spots",)]) == "walls and infill"
-    assert describe([("goal",), ("keep_percent",)]) == "optimizer goal"
     assert describe([("print_up",), ("infill",)]) == "changes"
 
 
@@ -172,7 +171,7 @@ def test_it_keeps_the_last_hundred_steps(clock):
 def test_reset_forgets_everything(clock):
     s = setup()
     history = SetupHistory(s, clock)
-    s.goal = "strongest"
+    s.detail = "fine"
     history.record(s)
     history.reset(Setup())
     assert history.undo_label is None and history.redo_label is None

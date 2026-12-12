@@ -924,8 +924,7 @@ class Resting:
 def _held_nodes(part: Part, setup: Setup, model: VoxelModel) -> np.ndarray:
     """Nodes held still: surface corners on the support faces, and for bolted holes the
     rings under the bolt heads (see project.bolt_hold). Corners on faces the part rests
-    against count too: the analysis lets go of them where they'd pull (_solve_resting),
-    while the optimizer treats them as fixed."""
+    against count too: the analysis lets go of them where they'd pull (_solve_resting)."""
     held, resting = _support_nodes(part, setup, model)
     held[resting.nodes] = True
     return held

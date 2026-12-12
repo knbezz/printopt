@@ -263,7 +263,6 @@ class AnalysisPanel(QWidget):
         self._search: DirectionSearch | None = None
         self._infill_rows: list[tuple[InfillChoice, CaseCheck | None]] = []
         self._building = False
-        self._blocked = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -484,7 +483,7 @@ class AnalysisPanel(QWidget):
 
     def set_running(self, running: bool) -> None:
         for button in (self.analyze_button, self.find_button, self.compare_button):
-            button.setEnabled(not running and not self._blocked and self.part is not None)
+            button.setEnabled(not running and self.part is not None)
         self.export_button.setEnabled(not running and self.part is not None)
         self.stop_button.setEnabled(running)
         self.progress.setVisible(running)
@@ -500,12 +499,6 @@ class AnalysisPanel(QWidget):
         """A line under the Analyze and Export buttons (rich text)."""
         self.status_label.setText(f"<span style='color:{color}'>{text}</span>" if color and text else text)
         self.status_label.setVisible(bool(text))
-
-    def set_blocked(self, blocked: bool) -> None:
-        """While the optimizer runs, the analysis waits."""
-        self._blocked = blocked
-        for button in (self.analyze_button, self.find_button, self.compare_button):
-            button.setEnabled(not blocked and not self.stop_button.isEnabled() and self.part is not None)
 
     def show_checks(self, checks: list[CaseCheck] | None, envelope: CaseCheck | None = None,
                     result: AnalysisResult | None = None, message: str = "") -> None:

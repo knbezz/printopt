@@ -96,8 +96,6 @@ def test_the_print_tab_shows_the_part_on_the_plate(window):
     view.cube_clicked(Hit("region", (0, 0, 1)))  # the ViewCube's TOP
     assert np.allclose(view._camera().direction, (0, -1, 0))  # looks straight down at the plate
 
-    window.tabs.setCurrentWidget(window.optimize_tab)
-    assert np.allclose(view.axes, on_plate)
     window.tabs.setCurrentIndex(0)
     assert np.allclose(view.axes, np.eye(3))
 

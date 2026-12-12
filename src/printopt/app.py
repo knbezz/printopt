@@ -43,12 +43,10 @@ from .geometry import Part, part_from_shape
 from .history import SetupHistory
 from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, SOLID, TOP_LAYERS, InfillOption, infill_option
 from .materials import PLA_BASIC
-from .optimize import OptimizationResult, optimize_signature, result_record
-from .optimize_panel import OptimizePanel, OptimizeThread, duration
 from .orientation import DirectionSearch, PrintDirection, printing_measures, search_signature, stands_on_a_face
 from .output import ShapeError, infill_areas, part_as_is, plate_turn, write_print_file
-from .overlays import evened_colors, feature_colors, held_areas, roles_of, symbols
-from .project import FILE_SUFFIX, Setup, read_project, save_project, saved_optimization, setup_from_project
+from .overlays import feature_colors, held_areas, roles_of, symbols
+from .project import FILE_SUFFIX, Setup, read_project, save_project, setup_from_project
 from .samples import SAMPLES
 from .setup_panel import MUTED, WARNING, SetupPanel
 from .strength import ALONG, INFILL, MODE_NAMES
@@ -124,7 +122,6 @@ def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots=(), areas:
 
 class MainWindow(QMainWindow):
     analysisFinished = Signal()
-    optimizationFinished = Signal()
 
     def __init__(self):
         super().__init__()
@@ -136,14 +133,11 @@ class MainWindow(QMainWindow):
         self.result: AnalysisResult | None = None
         self.analyses: dict[str, AnalysisResult] = {}  # recent analyses by signature, oldest first
         self._plate_turns: dict[tuple, np.ndarray] = {}  # the view's axes on the plate, by print direction
-        self.optimization: OptimizationResult | None = None
         self.directions: DirectionSearch | None = None  # the latest suggested print directions
         self._choosing: DirectionSearch | None = None  # its two strongest, to pick from side by side (see _show_choice)
         self.comparison: InfillComparison | None = None  # the latest walls and infill compared
         self._compared_checks: tuple | None = None  # (comparison, what the checks depend on, rows): see _infill_rows
         self._thread: AnalysisThread | None = None
-        self._opt_thread: OptimizeThread | None = None
-        self._preview = None  # the shape so far, while the optimizer runs
         samples = PROJECT_DIR / "samples"
         self._last_dir = samples if samples.is_dir() else Path.home()
         self.interactive = True  # automated runs never stop to ask which part of a file to open
@@ -155,7 +149,6 @@ class MainWindow(QMainWindow):
         self.view_stack.addWidget(self.choice)
         self.setup_panel = SetupPanel()
         self.analysis_panel = AnalysisPanel()
-        self.optimize_panel = OptimizePanel()
         splitter = QSplitter()
         side = self._build_side()
         splitter.addWidget(side)
@@ -179,13 +172,6 @@ class MainWindow(QMainWindow):
         self.analysis_panel.exportRequested.connect(self.export_part)
         self.analysis_panel.shownChanged.connect(self._update_overlays)
         self.analysis_panel.layersToggled.connect(lambda _on: self._update_overlays())
-        self.optimize_panel.changed.connect(self._on_analysis_changed)
-        self.optimize_panel.optimizeRequested.connect(self.start_optimize)
-        self.optimize_panel.stopRequested.connect(self.stop_optimize)
-        self.optimize_panel.shownChanged.connect(self._update_overlays)
-        self.optimize_panel.ghostToggled.connect(lambda _on: self._update_overlays())
-        self.optimize_panel.exportRequested.connect(self.export_shape)
-        self.view.designHovered.connect(self._show_design_value)
         self.choice.picked.connect(self._direction_picked)
         self.choice.kept.connect(self._keep_direction)
         self.statusBar().showMessage("Open a part to start: File → Open (Ctrl+O), or drop its file on the window.")
@@ -207,8 +193,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._scrolling(self.setup_panel), "Setup")
         self.analysis_tab = self._scrolling(self.analysis_panel)  # the Print tab: the layers-only job
         self.tabs.addTab(self.analysis_tab, "Print")
-        self.optimize_tab = self._scrolling(self.optimize_panel)
-        self.tabs.addTab(self.optimize_tab, "Optimize")
         self.tabs.addTab(self._scrolling(self._build_part_tab()), "Part")
         self.tabs.currentChanged.connect(lambda _index: self._update_overlays())
         layout.addWidget(self.tabs, 1)
@@ -358,15 +342,10 @@ class MainWindow(QMainWindow):
         if part is None:
             return
         setup, warnings = setup_from_project(project, part)
-        record = saved_optimization(project)
-        if record is None and "optimization" in project.data:
-            warnings.append("The optimized shape saved with it was made for the part as it was, so it was left out.")
         self._apply(part, setup, path)
         if warnings:
             QMessageBox.warning(self, "Project opened with changes", "\n\n".join(warnings))
             self._set_dirty(True)
-        if record is not None:
-            self.start_restore(record)
 
     def _load_part(self, make_part, title: str):
         """make_part() with a wait cursor; a problem shows in a message and gives None."""
@@ -412,8 +391,7 @@ class MainWindow(QMainWindow):
 
     def _apply(self, part: Part, setup: Setup, project_path: Path | None):
         self.stop_analysis(wait=True)
-        self.stop_optimize(wait=True)
-        self.result = self.optimization = self.directions = self.comparison = self._compared_checks = None
+        self.result = self.directions = self.comparison = self._compared_checks = None
         self._choosing = None
         self.analyses = {}
         self.part, self.setup, self.project_path = part, setup, project_path
@@ -422,7 +400,6 @@ class MainWindow(QMainWindow):
         self.view.show_part(part)
         self.setup_panel.set_project(part, setup)
         self.analysis_panel.set_project(part, setup)
-        self.optimize_panel.set_project(part, setup)
         self.part_label.setText(self._describe_part(part))
         self._on_view_selection([])
         self._refresh_results()
@@ -485,8 +462,7 @@ class MainWindow(QMainWindow):
                 step_path = path.with_suffix(".step")
                 export_step(self.part.shape, str(step_path))
                 self.part.source = step_path
-            record = result_record(self.optimization) if self._optimization_current() else None
-            save_project(path, self.part, self.setup, record)
+            save_project(path, self.part, self.setup)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Couldn't save the project", str(exc))
             return False
@@ -523,14 +499,12 @@ class MainWindow(QMainWindow):
     def _on_setup_changed(self):
         self._edited()
         self.analysis_panel.refresh()  # "as modeled" follows the model's up direction
-        self.optimize_panel.refresh()
         self._set_dirty(True)
         self._refresh_results()
 
     def _on_analysis_changed(self):
-        """The print direction, overhang limit, detail, infill or optimizer goal was edited."""
+        """The print direction, overhang limit, detail or infill was edited."""
         self._edited()
-        self.optimize_panel.refresh()
         self._set_dirty(True)
         self._refresh_results()
 
@@ -560,7 +534,6 @@ class MainWindow(QMainWindow):
             cases = {path[1] for path in paths if len(path) > 1 and path[0] == "cases"}
             self.setup_panel.refresh(next(iter(cases)) if len(cases) == 1 else None)  # the case it changed
             self.analysis_panel.refresh()
-            self.optimize_panel.refresh()
             self._set_dirty(True)
             self._refresh_results()
             self.statusBar().showMessage(f"{done} {label}.", 4000)
@@ -594,14 +567,11 @@ class MainWindow(QMainWindow):
     def _analysis_showing(self) -> bool:
         return self.tabs.currentWidget() is self.analysis_tab
 
-    def _optimize_showing(self) -> bool:
-        return self.tabs.currentWidget() is self.optimize_tab
-
     def _view_axes(self):
-        """Which way is up in the 3D view (see PartView.set_axes). On the Print and Optimize
-        tabs, where the plate shows, the printer's: the part sits on the plate as it'll print,
+        """Which way is up in the 3D view (see PartView.set_axes). On the Print tab, where the
+        plate shows, the printer's: the part sits on the plate as it'll print,
         turned as in the 3MF. Elsewhere the model's own up axis, which loads like "down" go by."""
-        if self.part is None or not (self._analysis_showing() or self._optimize_showing()):
+        if self.part is None or not self._analysis_showing():
             return self.setup.up_axis
         return self._plate_axes(self.setup.print_up_vector())
 
@@ -613,7 +583,7 @@ class MainWindow(QMainWindow):
         return self._plate_turns[key]
 
     def _update_overlays(self):
-        """Draw what the current tab is about: the setup, the analysis results or the optimizer's shape."""
+        """Draw what the current tab is about: the setup or the analysis results."""
         if self.part is None:
             return
         self._show_choice()
@@ -625,10 +595,6 @@ class MainWindow(QMainWindow):
             self.view.set_spots(self.setup.spots(), self._infill_areas())
         else:
             self.view.set_spots(None)
-        if self._optimize_showing():
-            self._show_optimization()
-            return
-        self.view.hide_design()
         if not self._analysis_showing():
             self.view.hide_results()
             self.view.set_bed(None)
@@ -724,39 +690,6 @@ class MainWindow(QMainWindow):
         arrows = symbols(self.part, self.setup, case) if case is not None else []
         self.view.set_symbols([(mesh, EDGE_COLOR) for mesh, _color in arrows])
 
-    def _show_optimization(self):
-        """The Optimize tab: the shape as it forms, then the result colored by how much of the
-        allowed strength each spot uses. Before that, the part with its setup."""
-        self.view.set_bed(self.setup.print_up_vector())
-        ghost = self.optimize_panel.ghost
-        if self._opt_thread is not None and self._preview is not None:
-            self.view.show_design(self._preview, ghost=ghost)
-            self._dark_arrows(self.setup_panel.case_index)
-            return
-        if self._optimization_current():
-            result = self.optimization
-            shown, shown_case = self.optimize_panel.shown()
-            values, spot, label = None, None, ""
-            if shown is not None:
-                points = np.asarray(result.surface.points)
-                values = result.analysis.values_at(shown.use, points, result.surface_held)
-                if shown.weakest is not None and len(points):
-                    spot = points[np.argmin(np.linalg.norm(points - shown.weakest, axis=1))]
-                    label = spot_label(shown)
-                if result.surface_blur is not None:
-                    values = evened_colors(result.surface_blur, values, points, spot, result.analysis.model.h)
-            self.view.show_design(result.surface, values, spot, label, ghost, sharp=True)
-            self._dark_arrows(shown_case)
-            return
-        case = self.setup_panel.case_index
-        self.view.hide_design()
-        self.view.hide_results()
-        self.view.set_feature_colors(feature_colors(self.part, self.setup, case, BASE))
-        self.view.set_symbols(symbols(self.part, self.setup, case))
-
-    def _optimization_current(self) -> bool:
-        return self.optimization is not None and self.optimization.signature == optimize_signature(self.setup)
-
     # ------------------------------------------------------------ analysis
 
     def start_analysis(self):
@@ -806,13 +739,12 @@ class MainWindow(QMainWindow):
         self.setup.detail = "fine"
         self._edited()
         self.analysis_panel.refresh()
-        self.optimize_panel.refresh()
         self._set_dirty(True)
 
     def _start_thread(self, result: AnalysisResult | None = None, find: bool = False, setup: Setup | None = None,
                       draft: AnalysisResult | None = None, compare: bool = False,
                       previous: InfillComparison | None = None):
-        if self.part is None or self._thread is not None or self._opt_thread is not None:
+        if self.part is None or self._thread is not None:
             return  # one heavy job at a time
         thread = AnalysisThread(self.part, copy.deepcopy(setup or self.setup), self, result=result, find=find,
                                 draft=draft, compare=compare, known=dict(self.analyses) if compare else None,
@@ -825,7 +757,6 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self._analysis_finished)
         self._thread = thread
         self.analysis_panel.set_running(True)
-        self.optimize_panel.set_blocked(True)
         thread.start()
 
     def stop_analysis(self, wait: bool = False):
@@ -839,7 +770,6 @@ class MainWindow(QMainWindow):
             self._thread = None
             self.analysis_panel.set_running(False)
             self.analysis_panel.set_status("")
-            self.optimize_panel.set_blocked(False)
 
     def _analysis_succeeded(self, result: AnalysisResult):
         thread = self.sender()
@@ -901,112 +831,8 @@ class MainWindow(QMainWindow):
         if thread is self._thread:
             self._thread = None
             self.analysis_panel.set_running(False)
-            self.optimize_panel.set_blocked(False)
             self.analysisFinished.emit()
         thread.deleteLater()
-
-    # ------------------------------------------------------------ optimizing
-
-    def start_optimize(self):
-        self._start_opt_thread()
-
-    def start_restore(self, record: dict):
-        """Make the optimized shape saved with the project again, in the background: it's
-        finished and checked as at the end of optimizing (seconds to a minute)."""
-        if self._start_opt_thread(record):
-            self.optimize_panel.set_status("Loading the optimized shape saved with the project…")
-
-    def _start_opt_thread(self, record: dict | None = None) -> bool:
-        if self.part is None or self._opt_thread is not None or self._thread is not None:
-            return False  # one heavy job at a time
-        thread = OptimizeThread(self.part, copy.deepcopy(self.setup), self, record=record)
-        thread.progressed.connect(self.optimize_panel.set_progress)
-        thread.previewed.connect(self._optimize_previewed)
-        thread.succeeded.connect(self._optimize_succeeded)
-        thread.failed.connect(self._optimize_failed)
-        thread.finished.connect(self._optimize_finished)
-        self._opt_thread, self._preview = thread, None
-        self.optimize_panel.set_running(True)
-        self.analysis_panel.set_blocked(True)
-        thread.start()
-        return True
-
-    def stop_optimize(self, wait: bool = False):
-        """The Stop button: finish now with the shape so far (it still gets checked). With
-        `wait` (opening another part, closing): drop it and wait until it has stopped."""
-        thread = self._opt_thread
-        if thread is None:
-            return
-        if not wait:
-            thread.stop_requested.set()
-            self.optimize_panel.set_status("Stopping: checking the shape so far…")
-            return
-        thread.abort_requested.set()
-        thread.wait()  # its messages still on the way are ignored: the thread is no longer current
-        self._opt_thread = self._preview = None
-        self.optimize_panel.set_running(False)
-        self.optimize_panel.set_status("")
-        self.analysis_panel.set_blocked(False)
-
-    def _optimize_previewed(self, surface):
-        if self.sender() is not self._opt_thread:
-            return
-        self._preview = surface
-        if self._optimize_showing():
-            self.view.show_design(surface, ghost=self.optimize_panel.ghost)
-
-    def _optimize_succeeded(self, result: OptimizationResult):
-        thread = self.sender()
-        if thread is not self._opt_thread:
-            return
-        self.optimization, self._preview = result, None
-        if thread.restoring:
-            self.optimize_panel.set_status("")
-        elif result.stopped:
-            self.optimize_panel.set_status("Stopped early.")
-        else:
-            self.optimize_panel.set_status(f"Done in {duration(result.seconds)}.")
-        self._refresh_results()
-        if result.signature != optimize_signature(self.setup):
-            self.optimize_panel.set_status("The setup changed while it ran.")
-        elif not thread.restoring:
-            self._set_dirty(True)  # the project file doesn't have the new shape yet
-
-    def _optimize_failed(self, message: str):
-        if self.sender() is not self._opt_thread:
-            return
-        self._preview = None
-        if message:
-            self.optimize_panel.set_status(html.escape(message), "#dc3c3d")
-        else:
-            self.optimize_panel.set_status("Stopped.")
-        self._update_overlays()
-
-    def _optimize_finished(self):
-        thread = self.sender()
-        if thread is self._opt_thread:
-            self._opt_thread = self._preview = None
-            self.optimize_panel.set_running(False)
-            self.analysis_panel.set_blocked(False)
-            self.optimizationFinished.emit()
-        thread.deleteLater()
-
-    def export_shape(self, path: str | Path | None = None):
-        """Save the optimized shape for the slicer: 3MF (or STL), in its print direction and
-        on the plate. Asks where, unless given a `path` (for automated runs)."""
-        result = self.optimization
-        if self.part is None or result is None or result.shape is None or not self._optimization_current():
-            return
-        path = self._print_path(path, f"{self.part.name} optimized")
-        if path is None:
-            return
-        try:
-            warnings = write_print_file(path, result.shape, self.setup.print_up_vector(), self.part.name,
-                                        infill_option(SOLID), self.setup.smooth_faces(self.part))
-        except OSError as exc:
-            QMessageBox.critical(self, "Couldn't export the shape", str(exc))
-            return
-        self._report_export(self.optimize_panel, path, warnings)
 
     def export_part(self, path: str | Path | None = None):
         """Save the part as it is for the slicer (from the Print tab): 3MF (or STL), turned to
@@ -1065,7 +891,7 @@ class MainWindow(QMainWindow):
     def _report_export(self, panel, path: Path, warnings: list[str], notes: list[str] = (),
                        infill: InfillOption | None = None, spots=(), areas: int = 0) -> None:
         """Tell what was exported on the tab that exported it, with any warnings and notes, and
-        what the file tells Bambu Studio (the optimizer's shapes are printed solid), with
+        what the file tells Bambu Studio, with
         spots (each one's infill) and your own infill areas (see slicer_notes)."""
         stl = path.suffix.lower() == ".stl"
         smooth = bool(self.setup.smooth_faces(self.part))
@@ -1085,8 +911,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_results(self):
         """Check the latest results against the setup as it is now. That's quick, so a new
-        safety factor or print direction shows at once; other changes need a new analysis.
-        An optimized shape is made for one setup, so any change makes it out of date."""
+        safety factor or print direction shows at once; other changes need a new analysis."""
         if self.part is None:
             return
         self.result = self.analyses.get(solve_signature(self.setup), self.result)  # back to a setup analyzed before
@@ -1115,15 +940,6 @@ class MainWindow(QMainWindow):
             if start is not None and start != self.setup.spot_percent:
                 note = f"{note} Compare again to look for spots that start at {self.setup.spot_percent}%.".strip()
             self.analysis_panel.show_infill(self._infill_rows(), spots_note=note)
-        if self.optimization is None:
-            self.optimize_panel.show_result(None, message="Optimize to find a lighter or stronger shape "
-                                                          "for this setup.")
-        elif not self._optimization_current():
-            self.optimize_panel.show_result(None, message="The setup or goal changed since the last "
-                                                          "optimization. Optimize again to see the new shape.")
-        else:
-            checks = check(self.optimization.analysis, self.part, self.setup)
-            self.optimize_panel.show_result(self.optimization, checks, worst_of(checks))
         self._update_overlays()
 
     def _infill_rows(self) -> list:
@@ -1181,15 +997,6 @@ class MainWindow(QMainWindow):
             text = self._use_text(value, shown)
         self.statusBar().showMessage(f"{label} · {text}")
 
-    def _show_design_value(self, value: float):
-        """The mouse over the optimized shape: -1 when it's off the shape."""
-        if value < 0:
-            self.statusBar().clearMessage()
-        elif math.isnan(value):
-            self.statusBar().showMessage("Held by a support, so not checked here")
-        else:
-            self.statusBar().showMessage(self._use_text(value, self.optimize_panel.shown()[0]).capitalize())
-
     @staticmethod
     def _use_text(value: float, shown) -> str:
         holds = shown.required * 100 / value if shown is not None and value > 0 else math.inf
@@ -1216,7 +1023,6 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.stop_analysis(wait=True)
-        self.stop_optimize(wait=True)
         self.view.close()
         self.choice.close_views()
         super().closeEvent(event)
@@ -1257,7 +1063,7 @@ def keep_out_of_the_way(window: QWidget) -> None:
 
 
 def run(path: str | None = None, screenshot: str | None = None, select: list[int] | None = None,
-        sample: str | None = None, case: int | None = None, analyze: bool = False, optimize: bool = False,
+        sample: str | None = None, case: int | None = None, analyze: bool = False,
         export: str | None = None, find: bool = False, compare: bool = False) -> int:
     app = create_app()
     window = MainWindow()
@@ -1283,9 +1089,6 @@ def run(path: str | None = None, screenshot: str | None = None, select: list[int
             window.compare_infill()
         else:
             window.start_analysis()
-    elif optimize and window.part:
-        window.tabs.setCurrentWidget(window.optimize_tab)
-        window.start_optimize()
     if automated:
         def finish():
             if screenshot:
@@ -1294,9 +1097,7 @@ def run(path: str | None = None, screenshot: str | None = None, select: list[int
             window.close()
 
         def snap():
-            if export and optimize:
-                window.export_shape(export)
-            elif export:
+            if export:
                 window.export_part(export)
             if export:
                 QTimer.singleShot(300, finish)  # once the export's message has room on screen
@@ -1304,8 +1105,6 @@ def run(path: str | None = None, screenshot: str | None = None, select: list[int
                 finish()
         if window._thread is not None:
             window.analysisFinished.connect(lambda: QTimer.singleShot(800, snap))
-        elif window._opt_thread is not None:
-            window.optimizationFinished.connect(lambda: QTimer.singleShot(800, snap))
         else:
             QTimer.singleShot(2500, snap)
     return app.exec()

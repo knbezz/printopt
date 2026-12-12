@@ -1,20 +1,19 @@
 [project]
 name = "printopt"
 version = "0.1.0"
-description = "Make 3D printed parts stronger: topology optimization that knows about layer lines."
+description = "Make 3D printed parts stronger: the best print direction and infill, knowing about layer lines."
 readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6",       # window, buttons, panels (Qt)
-    "pyvista",       # 3D view, and marching cubes for the smooth output surface
+    "pyvista",       # 3D view
     "pyvistaqt",     # puts the PyVista view inside the Qt window
     "build123d",     # CAD on OpenCascade: STEP import, faces, sketch + extrude
-    "gmsh",          # meshing for the final stress check
     "numpy",
     "scipy",
     "numba",         # compiles the solver's number crunching
-    "manifold3d",    # mesh booleans: trims the optimized shape with the original part
+    "manifold3d",    # closed meshes and booleans: the part for export, spots and infill areas
 ]
 
 [project.optional-dependencies]

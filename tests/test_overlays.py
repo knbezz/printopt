@@ -2,16 +2,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import pyvista as pv
 from build123d import Box
-from scipy.spatial import cKDTree
 
 from printopt import samples
-from printopt.analysis import WASHER, voxel_model
 from printopt.geometry import part_from_shape
 from printopt.overlays import (
-    LAYER_HEIGHT, ROLE_COLORS, SEAM_NUDGE, design_surface, evened_colors, feature_colors, layer_lines, layer_note,
-    layer_spacing, roles_of, split_held, surface_blur, symbols,
+    LAYER_HEIGHT, ROLE_COLORS, SEAM_NUDGE, feature_colors, layer_lines, layer_note, layer_spacing, roles_of, symbols,
 )
 from printopt.project import Load, LoadCase, Setup, Support, Zone
 
@@ -27,9 +23,9 @@ def find(part, predicate):
     return next(f.index for f in part.features if predicate(f))
 
 
-def test_support_color_wins_over_keep_in(bracket):
+def test_support_color_wins_over_smooth(bracket):
     hole = find(bracket, lambda f: f.kind == "hole")
-    setup = Setup(supports=[Support("bolted", [hole])], zones=[Zone("keep_in", [hole])])
+    setup = Setup(supports=[Support("bolted", [hole])], zones=[Zone("smooth", [hole])])
     colors = feature_colors(bracket, setup, 0, BASE)
     assert tuple(colors[hole]) == ROLE_COLORS["bolted"]
     other = find(bracket, lambda f: f.kind == "flat")
@@ -68,62 +64,6 @@ def test_roles_for_status_bar(bracket):
     hole = find(bracket, lambda f: f.kind == "hole")
     setup = Setup(supports=[Support("bolted", [hole])], zones=[Zone("smooth", [hole])])
     assert roles_of(hole, bracket, setup, 0) == ["Bolted hole", "Smooth"]
-
-
-def test_held_rings_on_an_optimized_shape_are_round(bracket):
-    # An optimized shape's surface comes from voxels, so its triangles don't line up with the
-    # rings under the bolt heads: the gray has to be cut along the rings themselves.
-    holes = [f for f in bracket.features if f.kind == "hole" and abs(f.axis_dir[2]) > 0.99]
-    setup = Setup(supports=[Support("bolted", [hole.index for hole in holes])])
-    model, _held, _notes = voxel_model(bracket, setup, 0.75)
-    surface = design_surface(model, np.ones(model.n_elements))
-    cut, held = split_held(surface, bracket, setup, 0.5 * model.h)
-    assert cut.area == pytest.approx(surface.area, rel=1e-6)  # nothing lost or doubled
-    assert 0.0 < held.mean() < 0.2
-    # Where the two sides meet, the cut leaves a point on each.
-    on_held = cut.points[held]
-    seam = on_held[cKDTree(cut.points[~held]).query(on_held)[0] < 1e-6]
-    for hole in holes:
-        relative = seam - hole.axis_point
-        axial = relative @ hole.axis_dir
-        radial = np.linalg.norm(relative - np.outer(axial, hole.axis_dir), axis=1)
-        for end in hole.axial_range:
-            ring = radial[(np.abs(axial - end) < 0.6) & (radial > 0.7 * hole.diameter) & (radial < 1.6 * hole.diameter)]
-            assert len(ring) > 40
-            assert np.abs(ring - WASHER * hole.diameter).max() < 0.15  # marking whole triangles: ~0.6
-
-
-def test_colors_on_a_finished_shape_are_evened_out():
-    plane = pv.Plane(i_size=20, j_size=20, i_resolution=40, j_resolution=40)  # squares, 0.5 mm
-    points = np.asarray(plane.points)
-    blur = surface_blur(plane)
-    assert blur.shape == (plane.n_points, plane.n_points) and np.allclose(blur.sum(axis=1), 1.0)
-
-    steps = np.where(points[:, 0] > 0, 60.0, 20.0)  # a stair step across the middle
-    steps[np.abs(points[:, 1]) < 1.0] = np.nan      # and a held strip across it
-    even = evened_colors(blur, steps, points)
-    known = ~np.isnan(steps)
-    assert np.array_equal(np.isnan(even), ~known)
-    assert np.all((even[known] > 20.0 - 1e-9) & (even[known] < 60.0 + 1e-9))
-    far = known & (np.abs(points[:, 0]) > 2.25)  # four rounds reach 2 mm
-    assert np.abs(even[far] - steps[far]).max() < 1e-9  # untouched, and the held strip didn't leak in
-    edge = known & (np.abs(points[:, 0]) < 0.3)
-    assert np.all((even[edge] > 25.0) & (even[edge] < 55.0))
-
-    def at(x, y):
-        return int(np.argmin(np.linalg.norm(points - [x, y, 0.0], axis=1)))
-
-    peaks = np.full(plane.n_points, 50.0)
-    peaks[at(5, 5)], peaks[at(-5, -5)] = 90.0, 120.0
-    even = evened_colors(blur, peaks, points)
-    assert even[at(5, 5)] < 60.0       # a lone peak is evened out...
-    assert even[at(-5, -5)] == 120.0   # ...but one that's too weak stays red
-    even = evened_colors(blur, peaks, points, spot=points[at(5, 5)], reach=0.5)
-    assert even[at(5, 5)] == 90.0      # at the weakest spot it shows the number on its label
-    assert even[at(-5, 5)] == 50.0
-
-
-# ------------------------------------------------------------ layer lines
 
 
 def pieces(lines):

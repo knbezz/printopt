@@ -1,5 +1,5 @@
 """Undo and redo for the setup: supports, loads, load cases, surfaces, the safety factor, the
-print direction, the walls and infill and the optimizer's goal, everything a project saves
+print direction and the walls and infill, everything a project saves
 about it. Not the selection, nor results: going back to a setup that was analyzed shows its
 results again anyway (the app keeps the last few).
 
@@ -30,8 +30,6 @@ AREAS = {
     "material": "material",
     "print_up": "print direction",
     "detail": "detail",
-    "goal": "optimizer goal",
-    "keep_percent": "optimizer goal",
     "overhang_limit": "overhang limit",
     "infill": "walls and infill",
     "solid_spots": "walls and infill",

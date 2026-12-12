@@ -20,7 +20,7 @@ Build order for v1 (a proposal; the order can change):
    - Changing the print direction, safety factor or the constant/shock options re-checks the result instantly. Changing supports, loads or detail marks the result out of date.
    - The print direction and detail level are saved in the project. "Lay selected face on the bed" picks the direction from a flat face.
    - Not built yet: the gmsh check on the final shape (after v1). Different stiffness across the layers turned out not to be needed (6c).
-4. **Optimizer — done.** Topology optimization on the voxel grid, for every load case at once, coarse to fine, with a live preview. An Optimize tab with two goals: "Lightest that holds" (least plastic while every load case keeps its safety factor) and "Strongest for a weight" (the user picks how much plastic to keep, shown in grams). Choices made while building it:
+4. **Optimizer — built, then removed completely (2026-12-12, see 19).** What it was: Topology optimization on the voxel grid, for every load case at once, coarse to fine, with a live preview. An Optimize tab with two goals: "Lightest that holds" (least plastic while every load case keeps its safety factor) and "Strongest for a weight" (the user picks how much plastic to keep, shown in grams). Choices made while building it:
    - **Method:** a density per voxel with SIMP (stiffness ~ density³), a density filter (radius 1.6 mm, or two voxels if that's more) and a projection that pushes densities to solid or empty, sharper as it goes. Steps by MMA (`mma.py`, Svanberg's method with one constraint). The strength measure is the analysis's own (along the layers, layers pulled apart, layers sliding), with stress counted as density^0.5 times the solid stress so empty voxels don't count, combined over all voxels and load cases into a smooth peak (a P-norm, P = 10) that's rescaled each step to match the true peak. Slopes come from one extra solve per load case.
    - **Both goals are the same problem:** the lowest peak for a budget of plastic. For "lightest" the budget shrinks while the weakest spot uses under 100% and grows while it uses more, by at most 5% a step. Asking for the least plastic under a strength limit directly was tried first and wasn't steady: on the finer voxels the weakest spot ran away to over 3000% while it kept cutting elsewhere.
    - **Coarse to fine:** about 8,000 voxels first, then Draft (60,000) or Fine (60,000, then 300,000). A finer stage starts from the coarser one's smoothed densities. A stage moves on when the result stops changing.
@@ -31,7 +31,7 @@ Build order for v1 (a proposal; the order can change):
    - Any change to the setup, print direction, detail or goal marks the result out of date. Since step 5 it's saved in the project.
    - Tool access: the optimizer only carves, so the space above bolts stays as open as in the original. Keep-out starts to matter with room-to-grow blocks (after v1).
    - Also built for it: solver speed-ups for solving the same voxels over and over (Numba loops, `ElasticSolver.update_scale`, a faster coarse-grid factorization; Numba's cache lives in `%LOCALAPPDATA%\printopt\numba-cache`).
-5. **Output — done.** The optimized voxels become a smooth surface, trimmed with the original part so everything that wasn't carved keeps its exact CAD faces. The finished shape is checked for thin spots and analyzed once more, exported as 3MF or STL on the P1S plate ("Export for printing…" on the Optimize tab), and saved in the project. Choices made while building it (`output.py`):
+5. **Output — done; its optimized-shape half went with the optimizer (19).** The optimized voxels become a smooth surface, trimmed with the original part so everything that wasn't carved keeps its exact CAD faces. The finished shape is checked for thin spots and analyzed once more, exported as 3MF or STL on the P1S plate ("Export for printing…" on the Optimize tab), and saved in the project. Choices made while building it (`output.py`):
    - **Smooth surface:** the solid/empty voxels are copied a few voxels out past the part (so the surface lands outside it wherever the shape is solid), blurred by one voxel, sampled twice as finely, then drawn with VTK's flying edges (a fast marching cubes) and smoothed with Taubin smoothing (40 rounds; it smooths without shrinking). Simplifying to within 0.01 mm halves the triangles.
    - **Trim:** intersected with a finer mesh of the part's CAD faces (within 0.01 mm) with manifold3d. The result remembers which triangles are new (carved) and which are the part's own. Bits the smoothing cuts loose from every support are left out, with a note.
    - **Thin spots:** from each point of the carved surface, a ray goes in (1.6 mm) and one goes out (1 mm). A hit counts only if the surface it meets faces back within 30°, so places where the carved surface meets a CAD face at an angle aren't flagged. Patches under 2 mm² are ignored, and both sides of one wall or gap count as one spot. It warns below 90% of the limits (1.44 mm and 0.9 mm) and names the nearest faces. A warning only: nothing is changed.
@@ -236,19 +236,14 @@ Build order for v1 (a proposal; the order can change):
    - **No sliding either** (decided 2026-12-12): printopt is about the 3D part itself, nothing around it, so how much friction the mount gives isn't worked out. A face the part rests against holds it without sliding wherever it presses, as before.
    - The arrow at the weakest spot (6g) was built the same day.
 
+19. **The optimizer removed completely** (decided 2026-12-12). printopt finds the strongest way to print a part as it is; it doesn't reshape parts. Gone: the Optimize tab, `optimize.py`, `mma.py`, `optimize_panel.py` and their tests; the smooth-shape code in `output.py` (smoothing, trimming, the thin-spot check) and in `overlays.py`; the optimized-shape view in `viewer.py`; `--optimize` on the command line; the optimizer goal; keep-in faces; "Leave room for the bolt head and a hex key" on bolted holes and bolt loads; the optimizer's strength slopes in `strength.py`; gmsh from the dependencies (it was never used). Kept: the export of the part as it is, spots, infill areas and everything on the Print tab. Old project files still open: their goal, bolt-head room and saved optimized shape are ignored, and keep-in faces are left out with a note. The notes on 4, 5 and the design sections below that were only for the optimizer are kept as history.
+
 **After v1**, roughly in this order:
 - ~~**Stress-based modifiers**~~: built as 7 (solid where loaded) and 11 (denser where loaded, your own infill areas).
-- **The optimizer out of experimental — on hold** (decided 2026-12-10): it stays an experimental tab for now. The jobs planned for it, for when it comes back:
-  - Smoothing can cut a thin link and drop a piece of the shape, seen on the quick test's coarse voxels since 6c (it notes it, but the shape keeps less than asked).
-  - Always check the finished shape at Fine, and repair against that check, since Draft reads peaks low (the bracket's knock case: 6.1× at Draft, 4.6× at Fine).
-  - Printability: teardrop holes, no new overhangs above smooth faces, thin spots marked in the 3D view.
-  - Keep-out and room to grow: bodies named "keepout" or "grow" in the Fusion STEP first, then the sketch-and-extrude tool.
-  - Fully optimizing the top 3 print directions to compare them.
-  - Speed: time a Fine run, and start on the GPU only if it's too slow.
-  - The gmsh check.
+- ~~**The optimizer**~~: removed completely (19).
 
 ## Version 1 scope
-Layers-only (changed 2026-12-09), plus comparing infill options (added the same day, after 6b): import a STEP file (since 15 also STL, 3MF and other meshes), pick faces for mounts and loads, one material (PLA Basic), several load cases, check how strong the part is with layer lines in mind, find the best print direction, compare a few wall and infill options for strength (weight and print time not shown since 17), and export a 3MF for Bambu Studio with the option picked. No reshaping in v1: the topology optimizer is built and stays visible as an experimental tab, but it isn't part of v1 and no more work goes into it until after v1.
+Layers-only (changed 2026-12-09), plus comparing infill options (added the same day, after 6b): import a STEP file (since 15 also STL, 3MF and other meshes), pick faces for mounts and loads, one material (PLA Basic), several load cases, check how strong the part is with layer lines in mind, find the best print direction, compare a few wall and infill options for strength (weight and print time not shown since 17), and export a 3MF for Bambu Studio with the option picked. No reshaping: the topology optimizer was removed completely (19).
 
 ## Material: Bambu PLA Basic
 Source: Bambu Lab, *PLA Basic Technical Data Sheet V2.0* (https://cdn.shopify.com/s/files/1/0380/5149/files/Bambu_PLA_Basic_Technical_Data_Sheet.pdf). Values copied from the sheet.
@@ -320,33 +315,17 @@ Also decided for v1:
 - Several load cases per part, designed for the worst one. Every case gets checked in every print orientation.
 - Safety factor around 2 by default, with "constant load" (PLA creeps) and "shock" options that add margin.
 
-## Keep-in and keep-out zones (decided)
-- **Keep-in** is material the optimizer can't remove. **Keep-out** is space that must stay empty.
-- **Automatic keep-in:** every face with a load or support keeps a layer about 2 mm thick (5 wall lines on a 0.4 mm nozzle). Bolt holes keep a ring about as wide as the bolt (M4 hole → 4 mm ring).
-- **Manual keep-in:** click a face and set a thickness.
-- **Tool access:** an automatic keep-out cylinder above each bolt hole, so the bolt and a hex key still fit. Can be turned off per hole.
-- **Sketch and extrude tool, built in:**
-  1. Pick a plane: a flat face of the part, or a standard plane (top, front, side), with an optional offset.
-  2. Sketch rectangles, circles and lines with dimensions typed in mm, snapping to the part's edges, corners and hole centers.
-  3. Extrude a set distance, both directions, or through the whole part.
-  4. The result is a new body (shown see-through red) that stays editable.
-  - No sketch constraints in v1 (Fusion-style "keep horizontal", "equal length" rules). Typed dimensions plus snapping instead.
-  - The same tool makes keep-out bodies, keep-in bodies, and extra blocks that give the optimizer room to grow.
-- **Design space:** the imported part is the maximum shape and the optimizer only carves material away, unless extra blocks are added with the sketch tool.
-- **Backup:** keep-out bodies modeled in Fusion and exported in the same STEP (bodies named "keepout").
+## Keep-in and keep-out zones
+Dropped with the optimizer (19): they only said what it could carve.
 
 ## Printability (decided)
 - **Supports are the slicer's job.** The tool never makes supports; Bambu Studio does. Overhangs are allowed in general.
 - **Smooth faces:** the user clicks faces that must come out smooth, like a visible front or a face that slides against another part.
-  - They become keep-in, so they can't be carved away.
   - A smooth face can't be an overhang in the chosen print orientation. Orientations that break this are ruled out.
   - No new overhang directly above a smooth face, because its supports would stand on it.
   - Overhang limit for these checks: 45° from vertical by default, adjustable up to 55° (the PLA Basic sheet's max).
   - Export: support blockers painted on the smooth faces in the 3MF (6j).
-- **Minimum strut thickness:** about 1.6 mm (4 wall lines with a 0.4 mm nozzle).
-- **Minimum gap:** about 1 mm, so nearby struts don't fuse.
-- **Flat base:** the face on the bed becomes keep-in, and the orientation search prefers a large flat contact area.
-- **Sideways holes:** warn, and offer a teardrop shape (pointed top that prints without support).
+- **Flat base:** the orientation search prefers a large flat contact area.
 - **Bridges:** treated as overhangs in the smooth-face checks. Since 6f, the support estimate doesn't count bridges up to 30 mm (PLA Basic's longest) or the tops of holes lying sideways.
 - **Build volume:** check the part fits the P1S's 256 × 256 × 256 mm in the chosen orientation.
 
@@ -357,19 +336,15 @@ Also decided for v1:
 - **Tiebreakers:** less support, less height (faster print), bigger flat base. The strongest standing on a face comes first, and the strongest overall (at any angle, balancing on an edge or a corner) second; when that holds at least 2% more, the user picks between them side by side (14, decided 2026-12-11). The 25% rule of 6f is gone.
 - **Keeping it fast:**
   1. Compute the stresses in the original part once and check every direction against them. Close enough for ranking, and nearly instant.
-  2. Run the full optimization on the top 3.
-  3. Show them side by side with a color map of where layers get pulled apart. The user picks.
-  - First version (6a, built): the ranked list from step 1 only, and the user picks from it. Steps 2 and 3 come later, as a button. Since 12 (2026-12-11) the part turns to the first one when the search is done, and the user can click another or undo. Since 14 the strongest on a face and the strongest overall show side by side, colored by strength used, when they differ by 2% or more, and the user picks one.
+  2. Show the two strongest side by side, and the user picks (12).
+  - First version (6a, built): the ranked list from step 1 only, and the user picks from it. Since 12 (2026-12-11) the part turns to the first one when the search is done, and the user can click another or undo. Since 14 the strongest on a face and the strongest overall show side by side, colored by strength used, when they differ by 2% or more, and the user picks one.
 - **Manual override:** skip the search and lock an orientation.
 
 ## Output (decided)
 **Shape**
-- The raw optimizer result (voxels) is wrapped in a smooth surface with marching cubes, then smoothed further.
-- Keep-in areas stay exact: bolt holes, smooth faces and the flat base keep their original CAD shape. How: where the shape is solid at the part's outside, the smooth surface is let out a little past it, then trimmed with the original part (a mesh boolean, like Combine → Intersect in Fusion), using manifold3d. Everything the optimizer didn't carve comes back as the real CAD faces; only the carved surfaces are new. This works because the optimizer only ever removes material.
-- Checked to be watertight (closed, no gaps), and re-checked against the 1.6 mm strut and 1 mm gap rules after smoothing (a warning, not a fix).
-- The exported shape is turned back into voxels and analyzed once more, so the safety factors shown are for the exact file that gets printed.
-- Exported from the Optimize tab as 3MF, already turned to the chosen orientation, flat on the bed and centered on the P1S plate. STL optional. Fusion can open the 3MF as a mesh.
-- The 3MF is written directly (it's a zip file with the mesh in XML), not with lib3mf: Bambu Studio's extras for step 6 are its own files in that zip, which lib3mf doesn't know about anyway.
+- The part itself, its CAD faces finely meshed and closed (`output.part_as_is`).
+- Exported from the Print tab as 3MF, already turned to the chosen orientation, flat on the bed and centered on the P1S plate. STL optional.
+- The 3MF is written directly (it's a zip file with the mesh in XML), not with lib3mf: Bambu Studio's extras are its own files in that zip, which lib3mf doesn't know about anyway.
 
 **Print settings in the 3MF**
 - The walls and infill picked on the Print tab (6i), written into the file as Bambu Studio's settings for the part, so the print matches what was analyzed (6j). An STL can't carry them, so its export note says what to set in Bambu Studio.
@@ -377,36 +352,31 @@ Also decided for v1:
 - No strength preset (decided 2026-12-10, see 6j): no published test shows it clearly helps PLA Basic on a P1S.
 - Solid spots (7): modifier parts set to 100% infill where it's loaded most, so a light print holds without printing all of it heavier.
 
-**Report** (on the Optimize tab; no separate report file in v1)
-- Weight, compared to the original part.
+**Report** (on the Print tab; no separate report file in v1)
 - Safety factor for each load case ("holds 2.4× this load").
-- The weakest spot, and whether it fails by layers pulling apart.
+- The weakest spot, whether it fails by layers pulling apart or sliding, and an arrow for the way it pulls.
 - The stress color map.
 
-**Project file:** saves the part, loads, zones and settings, and the optimized result, so a design can be reopened and tweaked without running the optimizer again.
+**Project file:** saves the part's path, loads, surfaces and settings.
 
 ## Speed (decided)
-The slow part is the analysis: a big equation solve every optimizer step, for every load case, often 100+ steps.
-- **Voxel grid for optimizing:** every block is the same cube, so one cube's math is reused everywhere. Matrix-free solver: it never builds the giant equation table.
+The slow part is the analysis: a big equation solve for every load case.
+- **Voxel grid:** every block is the same cube, so one cube's math is reused everywhere. Matrix-free solver: it never builds the giant equation table.
 - **Multigrid solver:** a low-res solve speeds up the full-res one.
-- **Coarse to fine:** rough shape on a coarse grid first, then refine.
-- **Warm start:** each solve starts from the previous step's answer.
-- **Draft vs final:** the top 3 orientations run at draft quality; only the chosen one runs at final quality. Final needs voxels around 0.5 mm to get 1.6 mm struts right.
-- **Live preview:** the shape updates as it forms, and the run can be stopped anytime.
-- **Final check:** gmsh meshes the finished shape for an accurate stress check and the report (stress around bolt holes and so on).
-- **Hardware:** CPU first so it runs on any PC; GPU later for fine detail. This PC has an NVIDIA RTX 2070 Super (8 GB), so CuPy or PyTorch with CUDA will work.
-- **Target, not a promise:** a draft in a couple of minutes, a final result in about 10–20 minutes on a normal PC.
+- **Warm start:** a solve starts from a close answer when there is one (comparing walls and infill).
+- **Draft vs Fine:** Draft for a quick look; Find best direction always analyzes at Fine.
+- **Hardware:** CPU first so it runs on any PC; GPU later if needed. This PC has an NVIDIA RTX 2070 Super (8 GB), so CuPy or PyTorch with CUDA will work.
 
 ## Tech stack (decided)
 A Python desktop app:
 - **Window and buttons:** PySide6 (Qt).
 - **3D view:** PyVista, with face picking and color maps, inside the Qt window.
-- **CAD:** build123d (on OpenCascade): STEP import, faces, sketch and extrude.
-- **Meshing:** gmsh. **Smooth surface:** VTK's flying edges (a fast marching cubes, through PyVista), then Taubin smoothing.
+- **CAD:** build123d (on OpenCascade): STEP import, faces.
+- **Surfaces of spots and infill areas:** VTK's flying edges (a fast marching cubes, through PyVista).
 - **Solver:** NumPy/SciPy, sped up with Numba. GPU later with CuPy or PyTorch.
-- **3MF:** written directly (a zip file with XML), not lib3mf, since Bambu Studio's extras go in the same zip as their own files. **Mesh booleans:** manifold3d, for trimming the smooth shape with the original part.
+- **3MF:** written directly (a zip file with XML), not lib3mf, since Bambu Studio's extras go in the same zip as their own files. **Mesh booleans:** manifold3d, for closed meshes and trimming spots and infill areas with the part.
 - **Environment:** uv, pinned to a Python version all the libraries support (3.14 may be too new for some). The environment lives outside OneDrive.
-- **License:** gmsh is GPL, so a shared version with gmsh included has to be open source.
+- **License:** GPL-3.0-or-later (chosen when gmsh, which is GPL, was planned; it was never used and is gone since 19).
 - Not for v1: running fully in the browser, or writing it in C++.
 
 ## Calibration idea
@@ -419,7 +389,7 @@ Also needed: a test for layers sliding past each other (interlayer shear), since
 ## Topics still open
 1. ~~Material data~~ — PLA Basic chosen (above). No home calibration: the numbers come from published tests (job 6c).
 2. ~~Load cases~~: decided (see Load cases above).
-3. ~~Keep-out and keep-in zones~~: decided (see Keep-in and keep-out zones above).
+3. ~~Keep-out and keep-in zones~~: dropped with the optimizer (19).
 4. ~~Printability~~: decided (see Printability above).
 5. ~~Orientation search~~: decided (see Orientation search above).
 6. ~~Output~~: decided (see Output above).

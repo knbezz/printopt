@@ -1,5 +1,4 @@
-"""The finished shape: smoothing, trimming with the part, the thin-spot check, and the
-files for the slicer."""
+"""The part ready for the slicer, and the files for it."""
 
 import itertools
 import xml.etree.ElementTree as ET
@@ -8,16 +7,15 @@ import zipfile
 import manifold3d
 import numpy as np
 import pytest
-from build123d import Box
 
 from printopt import samples
 from printopt.geometry import part_from_shape, print_mesh
 from printopt.infill import OPTIONS, InfillArea, SolidSpots
 from printopt.output import (
-    CORE_NAMESPACE, MODEL_SETTINGS, PLATE, FinishedShape, ShapeError, area_shape, bambu_settings, finished_shape,
+    CORE_NAMESPACE, MODEL_SETTINGS, PLATE, FinishedShape, ShapeError, area_shape, bambu_settings,
     fits_plate, infill_areas, part_as_is, part_solid, placed_on_plate, plate_spin, plate_turn, print_rotation,
     solid_of,
-    spot_blobs, thin_spots, write_print_file,
+    spot_blobs, write_print_file,
 )
 from printopt.project import Setup, Zone
 from printopt.voxels import voxelize
@@ -31,15 +29,9 @@ def bracket():
 
 
 @pytest.fixture(scope="module")
-def block():
-    return part_from_shape(Box(40, 20, 10), name="block")  # x -20..20, y -10..10, z -5..5
-
-
-@pytest.fixture(scope="module")
 def whole_bracket(bracket):
-    """The bracket with nothing carved away."""
-    model = voxelize(bracket.mesh.points, bracket.mesh.triangles, 1.0)
-    return finished_shape(bracket, model, np.ones(model.n_elements, dtype=bool))
+    """The bracket ready to export."""
+    return part_as_is(bracket)
 
 
 def area(points, triangles):
@@ -72,100 +64,13 @@ def test_every_triangle_knows_its_cad_face(bracket, whole_bracket):
     areas = [face.area for face in bracket.faces]
     mesh = print_mesh(bracket)
     assert face_areas(mesh.points, mesh.triangles, mesh.face_of_triangle, len(areas)) == pytest.approx(areas, rel=1e-3)
-    for shape in part_as_is(bracket), whole_bracket:  # through merging the faces' points, and trimming
+    for shape in [whole_bracket]:  # through merging the faces' points
         assert len(shape.faces) == len(shape.triangles) and shape.faces.min() >= 0
         assert face_areas(shape.points, shape.triangles, shape.faces, len(areas)) == pytest.approx(areas, rel=1e-3)
 
 
-def test_with_nothing_carved_it_is_the_part_itself(bracket, whole_bracket):
-    assert whole_bracket.volume == pytest.approx(bracket.volume, rel=1e-4)
-    assert not whole_bracket.carved.any() and whole_bracket.notes == []
-
-
-def test_a_carved_dish_is_smooth_and_the_other_faces_stay_exact(block):
-    model = voxelize(block.mesh.points, block.mesh.triangles, 1.0)
-    dish = np.linalg.norm(model.element_centers() - [0.0, 0.0, 5.0], axis=1) < 4.5
-    shape = finished_shape(block, model, ~dish)
-    assert 8000 - shape.volume == pytest.approx(dish.sum(), rel=0.2)  # smoothing rounds a small pit in a bit
-    assert shape.carved.any()
-    carved = shape.points[np.unique(shape.triangles[shape.carved])]
-    assert np.all(np.linalg.norm(carved - [0.0, 0.0, 5.0], axis=1) < 6.0)  # new surface only at the dish
-    kept = shape.triangles[~shape.carved]
-    corners = shape.points[kept]
-    bottom = kept[np.all(np.abs(corners[:, :, 2] + 5.0) < 1e-9, axis=1)]
-    assert area(shape.points, bottom) == pytest.approx(800.0, rel=1e-9)  # the bed face, exactly as it was
-    top = kept[np.all(np.abs(corners[:, :, 2] - 5.0) < 1e-9, axis=1)]
-    rim = np.sqrt((800.0 - area(shape.points, top)) / np.pi)
-    assert rim == pytest.approx(4.5, abs=0.75)  # the top face, with a round hole where the dish is
-    assert solid_of(shape.points, shape.triangles, merge=False).volume() == pytest.approx(shape.volume)
-    # The triangles left of each CAD face still know it; the dish's are on none.
-    assert np.array_equal(shape.faces < 0, shape.carved)
-    assert np.array_equal(np.sort(shape.triangles[shape.faces == flat(block, [0, 0, 1]).faces[0]], axis=None),
-                          np.sort(top, axis=None))
-    assert np.array_equal(np.sort(shape.triangles[shape.faces == flat(block, [0, 0, -1]).faces[0]], axis=None),
-                          np.sort(bottom, axis=None))
-
-
-def test_bits_that_come_loose_are_left_out(block):
-    model = voxelize(block.mesh.points, block.mesh.triangles, 1.0)
-    x = model.element_centers()[:, 0]
-    shape = finished_shape(block, model, np.abs(x) > 4.0, anchors=model.element_centers()[x < -10.0])
-    assert shape.volume == pytest.approx(16 * 20 * 10, rel=0.03)  # only the held piece, x from -20 to -4
-    assert len(shape.notes) == 1 and "loose" in shape.notes[0]
-    assert shape.points[:, 0].max() < 0.0
-    assert np.array_equal(shape.faces < 0, shape.carved)  # the faces are still known after leaving bits out
-
-
-# ------------------------------------------------------------------ checking it
-
-def carved_shape(*cuts: manifold3d.Manifold, lip: float | None = None) -> FinishedShape:
-    """A 40 x 20 x 10 mm block (from the origin) with `cuts` taken out, and with `lip`, the
-    plastic under a plane that meets the top face at x = 40 at that angle (degrees) cut away
-    too, leaving a lip that comes to an edge of that angle. The cut surfaces count as carved."""
-    cuts = [cut.as_original() for cut in cuts]
-    result = manifold3d.Manifold.cube((40, 20, 10)).as_original()
-    for cut in cuts:
-        result = result - cut
-    if lip is not None:
-        a = np.radians(lip)
-        normal, offset = np.array([-np.sin(a), 0.0, np.cos(a)]), 10 * np.cos(a) - 40 * np.sin(a)
-        result = result.trim_by_plane(tuple(normal), offset)
-    mesh = result.refine_to_length(0.3).to_mesh64()
-    points = np.asarray(mesh.vert_properties)[:, :3].copy()
-    triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
-    carved = np.zeros(len(triangles), dtype=bool)
-    runs, ids = np.asarray(mesh.run_index) // 3, np.asarray(mesh.run_original_id)
-    for start, end, source in zip(runs[:-1], runs[1:], ids):
-        carved[start:end] = source in [cut.original_id() for cut in cuts]
-    if lip is not None:
-        carved |= np.all(np.abs(points[triangles] @ normal - offset) < 1e-6, axis=1)
-    return FinishedShape(points, triangles, carved, result.volume())
-
-
 def box(size, at):
     return manifold3d.Manifold.cube(size).translate(at)
-
-
-def test_thin_walls_and_narrow_gaps_are_found():
-    shape = carved_shape(box((16, 16, 10), (1, 2, 2)),     # a pocket leaving a 1 mm wall at x = 0
-                         box((0.6, 12, 10), (30, 4, 2)))   # a 0.6 mm slit: one gap, though it has two sides
-    thin, narrow = thin_spots(shape, 1.6, 1.0)
-    assert len(thin) == 1 and thin[0].size == pytest.approx(1.0, abs=0.02) and thin[0].point[0] < 1.5
-    assert thin[0].area > 50.0  # most of the pocket's side
-    assert len(narrow) == 1 and narrow[0].size == pytest.approx(0.6, abs=0.02)
-    assert narrow[0].point[0] == pytest.approx(30.3, abs=0.4)
-
-
-def test_thick_walls_and_ordinary_edges_are_fine():
-    thin, narrow = thin_spots(carved_shape(box((14, 14, 10), (3, 3, 3))), 1.6, 1.0)  # 3 mm walls all round
-    assert thin == [] and narrow == []
-    thin, narrow = thin_spots(carved_shape(lip=60.0), 1.6, 1.0)  # its tip is thin, but that's just an edge
-    assert thin == [] and narrow == []
-
-
-def test_a_razor_edge_counts_as_thin():
-    thin, _ = thin_spots(carved_shape(lip=10.0), 1.6, 1.0)
-    assert len(thin) == 1 and thin[0].size < 0.5 and thin[0].point[0] > 30.0
 
 
 # ------------------------------------------------------------------ the file for the slicer
@@ -226,7 +131,7 @@ def test_stl_file(tmp_path, bracket, whole_bracket):
 
 def test_the_part_as_it_is(tmp_path, bracket):
     shape = part_as_is(bracket)
-    assert not shape.carved.any() and shape.volume == pytest.approx(bracket.volume, rel=1e-4)
+    assert shape.volume == pytest.approx(bracket.volume, rel=1e-4)
     path = tmp_path / "bracket.3mf"
     assert write_print_file(path, shape, (0, 1, 0), "bracket") == []  # lying on its side
     with zipfile.ZipFile(path) as archive:
@@ -276,7 +181,7 @@ def test_solid_is_100_percent_infill_in_a_pattern_bambu_studio_takes_for_it():
 
 def test_smooth_faces_are_painted_with_the_support_blocker(tmp_path, bracket, whole_bracket):
     outside = flat(bracket, [-1, 0, 0])  # the bracket's outside face
-    for shape in part_as_is(bracket), whole_bracket:
+    for shape in [whole_bracket]:
         path = tmp_path / "bracket.3mf"
         assert write_print_file(path, shape, (0, 0, 1), "bracket", no_supports=outside.faces) == []
         names, model, config = read_3mf(path)
@@ -308,7 +213,7 @@ def test_a_shape_that_doesnt_know_its_faces_gets_no_paint(tmp_path):
 def bar_shape(x, y, z) -> FinishedShape:
     mesh = manifold3d.Manifold.cube((x, y, z)).to_mesh64()
     triangles = np.asarray(mesh.tri_verts).astype(np.int64).reshape(-1, 3)
-    return FinishedShape(np.asarray(mesh.vert_properties)[:, :3], triangles, np.zeros(len(triangles), bool), x * y * z)
+    return FinishedShape(np.asarray(mesh.vert_properties)[:, :3], triangles, x * y * z)
 
 
 def box_corners(x, y, z):

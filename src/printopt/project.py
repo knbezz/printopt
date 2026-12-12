@@ -1,7 +1,7 @@
 """What the user sets up on a part, and saving it as a project file (.printopt, JSON).
 
-Supports are shared by every load case; each load case has its own loads. Smooth and
-keep-in faces apply to the whole part, and so do infill areas (your own walls and infill
+Supports are shared by every load case; each load case has its own loads. Smooth
+faces apply to the whole part, and so do infill areas (your own walls and infill
 within some mm of some faces). Units: forces in N or kg, torque in N·m or as
 kg on a lever, lengths in mm.
 
@@ -32,7 +32,6 @@ CONSTANT_LOAD_FACTOR = 1.5
 # A load that hits suddenly (a drop, a knock) briefly pushes about twice as hard as the same
 # load set down gently.
 SHOCK_FACTOR = 2.0
-DEFAULT_KEEP_IN_MM = 2.0
 # An infill area (Zone "infill"): how far into the part it reaches from its faces, its walls
 # and its infill, to start with, and the range of each.
 DEFAULT_AREA_MM = 5.0
@@ -57,10 +56,8 @@ UP_AXES = ["+Z", "+Y"]
 
 SUPPORT_KINDS = {"fixed": "Fixed", "bolted": "Bolted hole", "rests": "Rests against"}
 LOAD_KINDS = {"force": "Force", "bolt": "Bolt load", "torque": "Torque"}
-ZONE_KINDS = {"smooth": "Smooth", "keep_in": "Keep-in", "infill": "Infill area"}
+ZONE_KINDS = {"smooth": "Smooth", "infill": "Infill area"}
 DETAIL_LEVELS = {"draft": "Draft", "fine": "Fine"}  # how fine the analysis voxels are
-GOALS = {"lightest": "Lightest that holds", "strongest": "Strongest for a weight"}
-DEFAULT_KEEP_PERCENT = 40.0  # strongest for a weight: how much of the plastic to keep
 # How far past vertical a surface may lean before it needs supports, degrees. Bambu's PLA
 # Basic sheet says 55° at most.
 DEFAULT_OVERHANG = 45.0
@@ -71,7 +68,6 @@ OVERHANG_RANGE = (30.0, 55.0)
 class Support:
     kind: str                  # "fixed", "bolted" or "rests" (see SUPPORT_KINDS)
     features: list[int]
-    tool_access: bool = True   # bolted: keep room for the bolt head and a hex key
 
 
 @dataclass
@@ -83,7 +79,6 @@ class Load:
     direction: str = "down"    # force: FORCE_DIRECTIONS, bolt: BOLT_DIRECTIONS
     lever_cm: float = 10.0     # torque given as kg on a lever this long
     reverse: bool = False      # torque: twist the other way
-    tool_access: bool = True   # bolt: keep room for the bolt head and a hex key
 
     @property
     def newtons(self) -> float:
@@ -106,9 +101,9 @@ class LoadCase:
 
 @dataclass
 class Zone:
-    kind: str                  # "smooth", "keep_in" or "infill"
+    kind: str                  # "smooth" or "infill"
     features: list[int]
-    thickness: float = DEFAULT_KEEP_IN_MM  # keep-in: mm of material kept under the faces; infill: how far in it reaches
+    thickness: float = 0.0     # infill: how far in it reaches, mm
     # An infill area: its own walls and infill (whole percent), printed within `thickness` mm
     # of its faces, when the part is printed with walls and infill (infill.InfillArea).
     walls: int = DEFAULT_AREA_WALLS
@@ -131,8 +126,6 @@ class Setup:
     # Which way is up on the printer, as a direction in the model. None: the model's own up.
     print_up: tuple[float, float, float] | None = None
     detail: str = "draft"
-    goal: str = "lightest"     # what the optimizer aims for, see GOALS
-    keep_percent: float = DEFAULT_KEEP_PERCENT  # strongest for a weight: % of the part's plastic
     overhang_limit: float = DEFAULT_OVERHANG    # degrees past vertical before supports are needed
     infill: str = SOLID        # walls and infill to print with: a key of infill.OPTIONS, or your own (infill.custom_key)
     # With walls and infill: spots where the infill prints solid too (Bambu Studio modifiers).
@@ -338,7 +331,7 @@ def describe_load(load: Load, part: Part) -> str:
 
 
 def describe_zone(zone: Zone, part: Part) -> str:
-    extra = f" {format_number(zone.thickness)} mm" if zone.kind == "keep_in" else ""
+    extra = ""
     if zone.kind == "infill":
         extra = f" {format_number(zone.thickness)} mm deep, {zone.walls} walls, {zone.percent}%"
     return f"{ZONE_KINDS[zone.kind]}{extra}: {feature_list(zone.features, part)}"
@@ -384,10 +377,9 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict | None = None) -> None:
+def save_project(path: str | Path, part: Part, setup: Setup) -> None:
     """Save the setup, pointing to the part's file (and which part of it, if it holds several:
-    part.body). `optimization` is an optimized
-    result to keep with it (see optimize.result_record)."""
+    part.body)."""
     path = Path(path)
     if part.source is None:
         raise ValueError("The part has no file to point to.")
@@ -414,8 +406,6 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             "material": setup.material,
             "print_up": None if setup.print_up is None else [round(float(v), 6) for v in setup.print_up],
             "detail": setup.detail,
-            "goal": setup.goal,
-            "keep_percent": setup.keep_percent,
             "overhang_limit": setup.overhang_limit,
             "infill": setup.infill,
             "custom_infill": setup.custom_infill,
@@ -423,7 +413,7 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             "solid_spots": setup.spots().record() if setup.spots() is not None else None,
         },
         "supports": [
-            {"kind": s.kind, "features": refs(s.features), "tool_access": s.tool_access}
+            {"kind": s.kind, "features": refs(s.features)}
             for s in setup.supports
         ],
         "cases": [
@@ -435,7 +425,7 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
                     {
                         "kind": load.kind, "features": refs(load.features), "amount": load.amount,
                         "unit": load.unit, "direction": load.direction, "lever_cm": load.lever_cm,
-                        "reverse": load.reverse, "tool_access": load.tool_access,
+                        "reverse": load.reverse,
                     }
                     for load in c.loads
                 ],
@@ -448,8 +438,6 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             for z in setup.zones
         ],
     }
-    if optimization is not None:
-        data["optimization"] = optimization
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -472,16 +460,6 @@ def read_project(path: str | Path) -> ProjectFile:
         candidates.append(Path(part["file_absolute"]))
     found = next((c.resolve() for c in candidates if c.is_file()), None)
     return ProjectFile(data, found)
-
-
-def saved_optimization(project: ProjectFile) -> dict | None:
-    """The optimized result saved with the project (see optimize.result_record), unless the
-    part file changed since: a changed part needs optimizing again."""
-    record = project.data.get("optimization")
-    saved = project.data["part"].get("sha256")
-    if not isinstance(record, dict) or project.part_path is None or not saved:
-        return None
-    return record if file_sha256(project.part_path) == saved else None
 
 
 def _within(value, limits: tuple, default):
@@ -521,12 +499,6 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
     detail = settings.get("detail")
     if not (isinstance(detail, str) and detail in DETAIL_LEVELS):
         detail = "draft"
-    goal = settings.get("goal")
-    if not (isinstance(goal, str) and goal in GOALS):
-        goal = "lightest"
-    keep = settings.get("keep_percent", DEFAULT_KEEP_PERCENT)
-    if isinstance(keep, bool) or not isinstance(keep, (int, float)) or not 1.0 <= keep <= 100.0:
-        keep = DEFAULT_KEEP_PERCENT
     overhang = settings.get("overhang_limit", DEFAULT_OVERHANG)
     if (isinstance(overhang, bool) or not isinstance(overhang, (int, float))
             or not OVERHANG_RANGE[0] <= overhang <= OVERHANG_RANGE[1]):
@@ -546,8 +518,6 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
         material=settings.get("material", "Bambu PLA Basic"),
         print_up=None if print_up is None else tuple(float(v) for v in print_up),
         detail=detail,
-        goal=goal,
-        keep_percent=float(keep),
         overhang_limit=float(overhang),
         infill=infill,
         solid_spots=spots,
@@ -559,7 +529,7 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
     for s in data.get("supports", []):
         ids = features(s["features"])
         if ids:
-            setup.supports.append(Support(s["kind"], ids, s.get("tool_access", True)))
+            setup.supports.append(Support(s["kind"], ids))
         else:
             dropped += 1
     for c in data.get("cases", []):
@@ -572,12 +542,16 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
             case.loads.append(Load(
                 raw["kind"], ids, amount=raw.get("amount", 5.0), unit=raw.get("unit", "kg"),
                 direction=raw.get("direction", "down"), lever_cm=raw.get("lever_cm", 10.0),
-                reverse=raw.get("reverse", False), tool_access=raw.get("tool_access", True),
+                reverse=raw.get("reverse", False),
             ))
         setup.cases.append(case)
     if not setup.cases:
         setup.cases.append(LoadCase("Load case 1"))
+    keep_in = False
     for z in data.get("zones", []):
+        if z.get("kind") == "keep_in":  # for the optimizer, which is gone
+            keep_in = True
+            continue
         if z.get("kind") not in ZONE_KINDS:
             warnings.append(f"A surface of a kind this version doesn't know (“{z.get('kind')}”) was left out.")
             continue
@@ -589,7 +563,10 @@ def setup_from_project(project: ProjectFile, part: Part) -> tuple[Setup, list[st
                                     int(_within(z.get("walls"), AREA_WALLS, DEFAULT_AREA_WALLS)),
                                     int(_within(z.get("percent"), AREA_PERCENT, DEFAULT_AREA_PERCENT))))
         else:
-            setup.zones.append(Zone(z["kind"], ids, z.get("thickness", DEFAULT_KEEP_IN_MM)))
+            setup.zones.append(Zone(z["kind"], ids))
+    if keep_in:
+        warnings.append("Its keep-in faces were for the optimizer, which printopt no longer has, so they were "
+                        "left out.")
 
     if missing:
         warnings.append("Couldn't find these in the part any more: " + ", ".join(missing) + ".")

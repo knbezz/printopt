@@ -11,7 +11,7 @@ from printopt.geometry import load_step, part_from_shape
 from printopt.infill import SolidSpots
 from printopt.project import (
     G, Load, LoadCase, Setup, Support, Zone, bolt_hold, can_add, describe_zone, load_direction, read_project,
-    save_project, saved_optimization, setup_from_project, torque_axis,
+    save_project, setup_from_project, torque_axis,
 )
 
 
@@ -95,9 +95,9 @@ def flat_facing(part, normal, z=None):
 
 def test_smooth_faces_are_the_cad_faces_of_the_features_marked_smooth(bracket):
     hole, outside = holes(bracket)["Hole Ø6.5 mm"], flat_facing(bracket, [-1, 0, 0])
-    setup = Setup(zones=[Zone("smooth", [hole]), Zone("keep_in", [outside]), Zone("smooth", [outside, hole])])
+    setup = Setup(zones=[Zone("smooth", [hole]), Zone.area([outside]), Zone("smooth", [outside, hole])])
     assert setup.smooth_faces(bracket) == sorted(bracket.features[hole].faces + bracket.features[outside].faces)
-    assert Setup(zones=[Zone("keep_in", [outside])]).smooth_faces(bracket) == []
+    assert Setup(zones=[Zone.area([outside])]).smooth_faces(bracket) == []
 
 
 def test_tips_suggest_resting_the_part_on_its_mount(bracket):
@@ -154,13 +154,12 @@ def make_setup(part):
     h = holes(part)
     outside = next(f.index for f in part.features if f.kind == "flat" and np.allclose(f.normal, [-1, 0, 0]))
     setup = Setup(safety_factor=2.5, up_axis="+Z")
-    setup.supports.append(Support("bolted", [h["Hole Ø5.5 mm #1"], h["Hole Ø5.5 mm #2"]], tool_access=False))
+    setup.supports.append(Support("bolted", [h["Hole Ø5.5 mm #1"], h["Hole Ø5.5 mm #2"]]))
     setup.cases = [
         LoadCase("Weight", [Load("bolt", [h["Hole Ø6.5 mm"]], amount=3, unit="kg", direction="down")], constant=True),
         LoadCase("Knock", [Load("force", [outside], amount=20, unit="N", direction="into")], shock=True),
     ]
     setup.zones.append(Zone("smooth", [outside]))
-    setup.zones.append(Zone("keep_in", [h["Hole Ø6.5 mm"]], thickness=3.0))
     return setup
 
 
@@ -179,7 +178,6 @@ def test_project_round_trip(bracket, tmp_path):
     reopened, warnings = setup_from_project(project, load_step(project.part_path))
     assert warnings == []
     assert reopened.safety_factor == 2.5
-    assert reopened.supports[0].tool_access is False
     assert [s.kind for s in reopened.supports] == ["bolted", "rests"]
     for before, after in zip(setup.supports, reopened.supports):
         assert labels(bracket, after.features) == labels(bracket, before.features)
@@ -187,23 +185,24 @@ def test_project_round_trip(bracket, tmp_path):
     assert reopened.cases[0].constant and reopened.cases[1].shock
     load = reopened.cases[0].loads[0]
     assert (load.kind, load.amount, load.unit, load.direction) == ("bolt", 3, "kg", "down")
-    assert reopened.zones[1].thickness == 3.0
+    assert [z.kind for z in reopened.zones] == ["smooth"]
 
 
-def test_the_optimized_shape_is_kept_until_the_part_changes(bracket_file, tmp_path):
-    step = tmp_path / "bracket.step"
-    step.write_bytes(bracket_file.read_bytes())
-    part = load_step(step)
-    record = {"voxel_size": 2.0, "voxels": 3, "solid": "eJxjAAAAAQAB", "notes": ["Ünïcode note"]}
+def test_old_projects_with_optimizer_settings_still_open(bracket, tmp_path):
     path = tmp_path / "bracket.printopt"
-    save_project(path, part, make_setup(part), record)
-    assert saved_optimization(read_project(path)) == record
-    save_project(path, part, make_setup(part))
-    assert saved_optimization(read_project(path)) is None
-    save_project(path, part, make_setup(part), record)
-    with open(step, "ab") as f:
-        f.write(b"\n")  # the part file changes: the shape was made for the old one
-    assert saved_optimization(read_project(path)) is None
+    save_project(path, bracket, make_setup(bracket))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["settings"].update(goal="strongest", keep_percent=55.0)
+    data["supports"][0]["tool_access"] = False
+    data["zones"].append({"kind": "keep_in", "features": data["zones"][0]["features"], "thickness": 2.0})
+    data["optimization"] = {"voxel_size": 2.0, "voxels": 3, "solid": "eJxjAAAAAQAB"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    reopened, warnings = setup_from_project(read_project(path), bracket)
+    assert [z.kind for z in reopened.zones] == ["smooth"]
+    assert warnings == ["Its keep-in faces were for the optimizer, which printopt no longer has, so they were left out."]
+    save_project(path, bracket, reopened)
+    text = path.read_text(encoding="utf-8")
+    assert not any(key in text for key in ("goal", "keep_percent", "tool_access", "keep_in", "optimization"))
 
 
 def test_print_direction_and_detail_are_saved(bracket, tmp_path):
@@ -395,27 +394,6 @@ def test_odd_infills_fall_back_to_solid(bracket, tmp_path, infill):
     path.write_text(json.dumps(data), encoding="utf-8")
     reopened, _ = setup_from_project(read_project(path), bracket)
     assert reopened.infill == "solid"
-
-
-def test_the_optimizer_goal_is_saved(bracket, tmp_path):
-    setup = make_setup(bracket)
-    assert (setup.goal, setup.keep_percent) == ("lightest", 40.0)
-    setup.goal, setup.keep_percent = "strongest", 55.0
-    path = tmp_path / "bracket.printopt"
-    save_project(path, bracket, setup)
-    reopened, _ = setup_from_project(read_project(path), bracket)
-    assert (reopened.goal, reopened.keep_percent) == ("strongest", 55.0)
-
-
-@pytest.mark.parametrize("goal, keep", [("best", 0), (None, 150), (["lightest"], True), (3, "40"), ("", float("nan"))])
-def test_odd_optimizer_goals_fall_back(bracket, tmp_path, goal, keep):
-    path = tmp_path / "bracket.printopt"
-    save_project(path, bracket, make_setup(bracket))
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["settings"]["goal"], data["settings"]["keep_percent"] = goal, keep
-    path.write_text(json.dumps(data), encoding="utf-8")
-    reopened, _ = setup_from_project(read_project(path), bracket)
-    assert (reopened.goal, reopened.keep_percent) == ("lightest", 40.0)
 
 
 def test_project_survives_a_re_export_with_new_face_order(bracket, tmp_path):

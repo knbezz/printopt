@@ -1,7 +1,7 @@
 # printopt
 
-Make 3D printed parts stronger: topology optimization that knows about layer lines.
-Import a part from Fusion, mark where it's mounted and where forces act, and get the strongest printable version for your printer.
+Make 3D printed parts stronger: find the print direction and the walls and infill that hold best, knowing that printed parts are weaker across their layers.
+Import a part from Fusion, mark where it's mounted and where forces act, and get a 3MF for Bambu Studio printed the strongest way.
 
 Work in progress. See [NOTES.md](NOTES.md) for the design and what's built so far.
 
@@ -54,13 +54,13 @@ Or open the sample project, which has supports, loads and two load cases set up:
 1. Select faces, then click a button under **Add from selection**. Hover a grayed-out button to see why it can't be used.
    - **Supports:** Fixed (glued or clamped), Bolted hole, or Rests against: a face that sits against a wall, shelf or table. Mark the face the part is bolted against this way, and the bolts clamp it there, held under the bolt heads like a real mount. Without it, bolted holes are held rigidly at both ends, and a tip at the bottom of the panel says so.
    - **Loads:** Force (spread over the faces), Bolt load (one hole) or Torque (one hole, pin or flat face). Enter kg or N; torque in N·m or as kg on a lever.
-   - **Surfaces:** Smooth (no supports may touch it), Keep-in (material the optimizer must keep) or Infill area: the part near these faces prints with its own walls and infill. Set how deep it reaches into the part (5 mm to start), its walls (1–10) and its infill (10–100%). It only counts when the part is printed with walls and infill (see the Print tab), and then the analysis, Compare walls and infill and the 3MF all use it.
+   - **Surfaces:** Smooth (no supports may touch it) or Infill area: the part near these faces prints with its own walls and infill. Set how deep it reaches into the part (5 mm to start), its walls (1–10) and its infill (10–100%). It only counts when the part is printed with walls and infill (see the Print tab), and then the analysis, Compare walls and infill and the 3MF all use it.
 2. Click an item in the **Setup** list to edit it or delete it (Delete key). Its faces get selected in the 3D view.
 3. **Load cases** are sets of loads that act at the same time. Add one with **+**. Supports and surfaces apply to every case; loads belong to the case shown. Tick **Constant load** (×1.5) or **Shock** (×2) for extra margin on top of the safety factor.
 4. If the model was made with Y up, set **Up direction** so "down" points the right way.
 5. Fix anything listed in orange at the bottom of the panel (tips in gray are optional), then save with Ctrl+S.
 
-In the 3D view, supports are green (fixed), teal (bolted) and blue (rests against), loads are red with arrows (for the load case shown), smooth faces are purple, keep-in faces are gold and infill areas' faces are pink. On the Print tab, with walls and infill, the infill areas show in pink through the part.
+In the 3D view, supports are green (fixed), teal (bolted) and blue (rests against), loads are red with arrows (for the load case shown), smooth faces are purple and infill areas' faces are pink. On the Print tab, with walls and infill, the infill areas show in pink through the part.
 
 ### Choosing how to print it
 
@@ -84,26 +84,13 @@ The color map shows **strength used**: light blue is barely loaded, dark blue is
 
 Changing the print direction or safety factor updates the results right away. Changing supports, loads or detail needs a new Analyze; until then the results are marked out of date. So does a new print direction with walls and infill picked, since the walls follow the layers. Going back to a setup analyzed a moment ago shows its results again. The suggested directions also go out of date when the loads, safety factors, smooth faces or overhang limit change, and the compared walls and infill when the setup or the print direction changes.
 
-### Optimizing the shape (experimental)
-
-Open the **Optimize** tab. It uses the print direction and detail from the Print tab. It's experimental: optimized shapes haven't been tested on real prints yet, and version 1 is about the Print tab.
-
-1. Pick a **goal**:
-   - **Lightest that holds:** as little plastic as possible while every load case keeps its safety factor.
-   - **Strongest for a weight:** keep the share of plastic you choose (with its weight in grams), as strong as it can be.
-2. Click **Optimize**. The shape shows up in the 3D view as it forms, with the original part faintly behind it. Draft takes a few minutes on the sample bracket. **Stop** finishes early and keeps the shape so far.
-
-It only takes plastic away. It keeps 2 mm under every loaded and held face, a ring as wide as the bolt around bolt holes, smooth and keep-in faces, and the face on the bed. Struts thinner than about 1.6 mm get thickened and gaps under 1 mm get filled.
-
-When it's done, the shape is smoothed. Everything the optimizer didn't carve keeps the part's exact faces, so holes, flats and the bed face come out as modeled. Then the finished shape gets a full strength check: the list shows each load case like the Print tab, and the shape is colored by strength used. The summary gives its weight next to the original's (printed solid, as the check assumes). If smoothing left a wall thinner than 1.6 mm or a gap narrower than 1 mm, a note says where. Any change to the setup, print direction, detail or goal marks the shape out of date.
-
 ### Exporting for printing
 
-**Export for printing…** on the Print tab saves the part as it is; the one under the result on the Optimize tab saves the optimized shape. Either way it's a 3MF (or STL) turned to the print direction, flat on the bed and in the middle of the P1S plate, ready to open in Bambu Studio. A long part that only fits corner to corner is turned on the plate. If it doesn't fit the printer's 256 mm at all, it's still saved, with a warning. The Print tab also warns if the part is too weak printed that way, or hasn't been analyzed with this setup, and notes when it was only checked at Draft, or when the Fine number hasn't settled.
+**Export for printing…** on the Print tab saves the part as a 3MF (or STL) turned to the print direction, flat on the bed and in the middle of the P1S plate, ready to open in Bambu Studio. A long part that only fits corner to corner is turned on the plate. If it doesn't fit the printer's 256 mm at all, it's still saved, with a warning. The Print tab also warns if the part is too weak printed that way, or hasn't been analyzed with this setup, and notes when it was only checked at Draft, or when the Fine number hasn't settled.
 
 The 3MF also carries what Bambu Studio needs to print it the way it was checked:
 
-- **Walls and infill:** the ones picked on the Print tab, set on the part itself: wall loops, sparse infill density with the gyroid pattern, 5 top and 3 bottom shell layers, and 0.2 mm layers. Solid is 100% infill. Optimized shapes are always for printing solid. Bambu Studio shows these on the part in its object list, over your process preset; your printer, filament and process presets stay as they are.
+- **Walls and infill:** the ones picked on the Print tab, set on the part itself: wall loops, sparse infill density with the gyroid pattern, 5 top and 3 bottom shell layers, and 0.2 mm layers. Solid is 100% infill. Bambu Studio shows these on the part in its object list, over your process preset; your printer, filament and process presets stay as they are.
 - **Spots**, with "denser where loaded" or "solid where loaded": each spot is a modifier on the part (listed under it as "Solid spot 1", or "Solid spot 2 (50% infill)", and so on) set to its infill, so the infill inside it prints denser while the walls and the rest stay as picked.
 - **Infill areas**, your own: each is a modifier on the part ("Infill area 1 (4 walls, 40% infill)") set to its walls and infill. With other walls than the rest of the part, Bambu Studio walls it all round, inside the part too, and walls the rest of the part along it: the analysis counts those walls. Where an area and a spot overlap, the area wins.
 - **Support blockers** painted on the smooth faces, so Bambu Studio puts no supports under them. If a smooth face would hang over in the print direction, the export warns that it may sag.
@@ -114,7 +101,7 @@ Open the file in Bambu Studio as a project: File → Open Project, or drop it on
 
 Ctrl+S saves the setup as a `.printopt` file next to the part. It stores the path to the part's file (and which part, if the file holds several), not a copy. If you change the part in Fusion and export it again, the project still opens: faces are found again by their shape and position, and you get a list of anything that changed or went missing.
 
-The optimized shape is saved too. Opening the project rebuilds and checks it again in a few seconds. If the part's file changed since, the saved shape is left out. Spots picked on the Print tab are saved with the walls and infill, and infill areas with the other surfaces.
+Spots picked on the Print tab are saved with the walls and infill, and infill areas with the other surfaces.
 
 ## Code layout
 
@@ -125,7 +112,7 @@ The optimized shape is saved too. Opening the project rebuilds and checks it aga
 | `src/printopt/meshes.py` | Parts from meshes: fixing the triangles, splitting them into parts, working out holes, flats and rounded edges |
 | `src/printopt/body_dialog.py` | Picking one part from a file that holds several |
 | `src/printopt/project.py` | The setup (supports, loads, load cases, surfaces), its rules, and project files |
-| `src/printopt/overlays.py` | Colors and arrows that show the setup in the 3D view, the layer lines, and the surface and colors of optimized shapes |
+| `src/printopt/overlays.py` | Colors and arrows that show the setup in the 3D view, and the layer lines |
 | `src/printopt/setup_panel.py` | The Setup tab: buttons, load cases, the list and the editors |
 | `src/printopt/voxels.py` | Turns the part into voxels and measures how full the edge voxels are |
 | `src/printopt/fem.py` | The stress solver: brick elements and a matrix-free multigrid solver |
@@ -135,14 +122,11 @@ The optimized shape is saved too. Opening the project rebuilds and checks it aga
 | `src/printopt/orientation.py` | The print direction search: directions to try, fine-tuning the strongest, support (bridges found on a voxel grid) and fit for each, the strongest on a face and overall, the ranking |
 | `src/printopt/analysis_panel.py` | The Print tab: print direction, Find best direction, overhang limit, detail, walls and infill, Analyze, Export, results list |
 | `src/printopt/choice.py` | Picking a print direction side by side: two 3D views that turn together, each with a button |
-| `src/printopt/mma.py` | How the optimizer takes a step (the Method of Moving Asymptotes) |
-| `src/printopt/optimize.py` | The optimizer: keep-in rules, filter, strength slopes, coarse to fine, final tidy-up and check, saving and restoring results |
-| `src/printopt/output.py` | The finished shape: smoothing, trimming with the part, the thin-spot check; the part as it is; the spots' blobs and the infill areas' shapes; 3MF (with Bambu Studio's settings, spot and infill-area modifiers and support blockers) and STL files |
-| `src/printopt/optimize_panel.py` | The Optimize tab (experimental): goal, Optimize and Stop, the result, Export |
-| `src/printopt/viewer.py` | 3D view: hover highlight, click to select, colors and symbols, the stress color map, layer lines, optimized shapes |
+| `src/printopt/output.py` | The part as it is, ready to export; the spots' blobs and the infill areas' shapes; 3MF (with Bambu Studio's settings, spot and infill-area modifiers and support blockers) and STL files |
+| `src/printopt/viewer.py` | 3D view: hover highlight, click to select, colors and symbols, the stress color map, layer lines, the weakest-spot arrow |
 | `src/printopt/app.py` | Main window, menus, opening, saving and exporting |
 | `src/printopt/materials.py` | Material data for Bambu PLA Basic: the data sheet, and the numbers the check uses for parts as printed |
 | `src/printopt/samples.py` | Sample parts, also written to `samples/` |
 | `tests/` | Automated tests |
 
-License: GPL-3.0-or-later (gmsh, which the tool uses, is GPL).
+License: GPL-3.0-or-later.

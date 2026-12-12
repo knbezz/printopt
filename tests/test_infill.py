@@ -21,7 +21,6 @@ from printopt.infill import (
     custom_key, custom_option, infill_option, known_infill, layer_crossings, plan_prints, same_option, wall_thickness,
 )
 from printopt.materials import PLA_BASIC
-from printopt.optimize import optimize_signature
 from printopt.orientation import search_signature
 from printopt.output import part_solid, solid_of
 from printopt.project import Load, LoadCase, Setup, Support
@@ -320,9 +319,8 @@ def test_signatures():
     # The walls follow the layers, so with walls and infill the print direction counts too.
     assert solve_signature(replace(setup, print_up=(1.0, 0.0, 0.0))) == solve_signature(setup)
     assert solve_signature(replace(walls, print_up=(1.0, 0.0, 0.0))) != solve_signature(walls)
-    # The search for print directions and the optimizer assume a solid print.
+    # The search for print directions assumes a solid print.
     assert search_signature(walls) == search_signature(setup)
-    assert optimize_signature(walls) == optimize_signature(setup)
     # A comparison is made for a print direction, whatever the infill and detail.
     assert compare_signature(walls) == compare_signature(replace(setup, detail="fine"))
     assert compare_signature(replace(setup, print_up=(1.0, 0.0, 0.0))) != compare_signature(setup)
@@ -333,7 +331,7 @@ def test_signatures():
     assert solve_signature(spotted) != solve_signature(walls)
     assert solve_signature(replace(walls, solid_spots=spot_box((0, 0, 0), (1, 1, 1)))) == solve_signature(spotted)
     assert solve_signature(replace(setup, solid_spots=spots)) == solve_signature(setup)
-    assert search_signature(spotted) == search_signature(setup) and optimize_signature(spotted) == optimize_signature(setup)
+    assert search_signature(spotted) == search_signature(setup)
     assert compare_signature(spotted) == compare_signature(walls)
 
 

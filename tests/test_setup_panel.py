@@ -50,7 +50,7 @@ def test_buttons_follow_the_selection(panel, bracket):
     assert enabled(panel) == set()
     panel.set_selection([h["Hole Ø5.5 mm #1"], h["Hole Ø5.5 mm #2"]])
     # Bolt load and torque take one hole.
-    assert enabled(panel) == {"fixed", "bolted", "rests", "force", "smooth", "keep_in", "infill"}
+    assert enabled(panel) == {"fixed", "bolted", "rests", "force", "smooth", "infill"}
     panel.set_selection([h["Hole Ø6.5 mm"]])
     assert enabled(panel) == set(panel.add_buttons)
 

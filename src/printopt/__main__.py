@@ -17,14 +17,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--analyze", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--find", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--compare", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--optimize", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--export", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     from .app import run
 
     return run(args.file, screenshot=args.screenshot, select=args.select, sample=args.sample, case=args.case,
-               analyze=args.analyze, optimize=args.optimize, export=args.export, find=args.find,
+               analyze=args.analyze, export=args.export, find=args.find,
                compare=args.compare)
 
 

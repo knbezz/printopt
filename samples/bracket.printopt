@@ -37,8 +37,7 @@
           "area": 86.3938,
           "size": 5.5
         }
-      ],
-      "tool_access": true
+      ]
     },
     {
       "kind": "rests",
@@ -54,8 +53,7 @@
           "area": 2352.48341,
           "size": null
         }
-      ],
-      "tool_access": true
+      ]
     }
   ],
   "cases": [
@@ -83,8 +81,7 @@
           "unit": "kg",
           "direction": "down",
           "lever_cm": 10.0,
-          "reverse": false,
-          "tool_access": true
+          "reverse": false
         }
       ]
     },
@@ -112,8 +109,7 @@
           "unit": "kg",
           "direction": "into",
           "lever_cm": 10.0,
-          "reverse": false,
-          "tool_access": true
+          "reverse": false
         }
       ]
     }
