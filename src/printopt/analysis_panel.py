@@ -872,16 +872,6 @@ class ResultsBox(QGroupBox):
             if c.draft_holds is not None and math.isfinite(c.draft_holds) and math.isfinite(c.holds):
                 lines.append(self._compared_with_draft(c))
         lines.append(f"Moves up to {c.max_move:.2f} mm under the load.")
-        cases = self._result.cases if self._result is not None else []
-        touching = cases[case_index].touching if case_index is not None and case_index < len(cases) else None
-        if touching is not None:
-            if touching >= 0.995:
-                lines.append("It presses on all of the face it rests against.")
-            elif touching <= 0.0:
-                lines.append("It lifts off all of the face it rests against: the other supports hold it.")
-            else:
-                share = f"{touching * 100:.0f}%" if touching >= 0.01 else "under 1%"
-                lines.append(f"It presses on {share} of the face it rests against. The rest lifts off.")
         if self._footer is not None:
             lines += self._footer
         elif self._result is not None:

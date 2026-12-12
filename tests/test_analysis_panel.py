@@ -119,20 +119,19 @@ def test_results_list(panel):
     assert panel.shown() == (None, None) and "Analyze again" in panel.details_label.text()
 
 
-def test_details_tell_how_much_of_the_mount_it_presses_on(panel):
+def test_details_dont_say_how_much_of_the_mount_it_presses_on(panel):
+    # The analysis works out where it presses (the numbers depend on it), but the details don't
+    # say: it doesn't help pick the print direction (NOTES 18).
     model = VoxelModel.from_mask(np.ones((1, 1, 1), dtype=bool), np.zeros(3), 1.0)
     cases = [CaseResult(name, np.zeros((1, 6)), np.zeros((8, 3)), 1, touching)
              for name, touching in (("Weight", 1.0), ("Knock", 0.03), ("Pull", 0.0))]
     result = AnalysisResult(model, cases, np.zeros(8, dtype=bool), np.ones(1, dtype=bool), "", 1.0)
     panel.show_checks([fake_check("Weight", 26.5, 3.0), fake_check("Knock", 10.7, 4.0), fake_check("Pull", 6.9, 2.0)],
                       fake_check("All load cases", 10.7, 4.0), result)
-    assert "presses on" not in panel.details_label.text()  # all load cases together
-    panel.results_list.setCurrentRow(1)
-    assert "It presses on all of the face it rests against." in panel.details_label.text()
-    panel.results_list.setCurrentRow(2)
-    assert "It presses on 3% of the face it rests against. The rest lifts off." in panel.details_label.text()
-    panel.results_list.setCurrentRow(3)
-    assert "It lifts off all of the face it rests against: the other supports hold it." in panel.details_label.text()
+    for row in range(panel.results_list.count()):
+        panel.results_list.setCurrentRow(row)
+        text = panel.details_label.text()
+        assert text and "presses on" not in text and "lifts off" not in text
 
 
 def test_details_compare_fine_with_draft(panel):
