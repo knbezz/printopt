@@ -9,13 +9,17 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from build123d import Box, Pos
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from printopt.app import PROJECT_DIR, MainWindow
+from printopt.body_dialog import BodyDialog
+from printopt.formats import read_bodies
+from printopt.geometry import part_from_shape, print_mesh
 from printopt.infill import SOLID
 from printopt.orientation import DirectionSearch, PrintDirection, search_signature
-from printopt.output import plate_turn
+from printopt.output import plate_turn, write_stl
 from printopt.viewcube import Hit
 
 
@@ -168,3 +172,103 @@ def test_the_choice_waits_for_the_print_tab_and_goes_with_an_edit(window):
     window.tabs.setCurrentIndex(0)
     window.tabs.setCurrentWidget(window.analysis_tab)
     assert window.view_stack.currentWidget() is window.view  # picked: it doesn't come back
+
+
+# ------------------------------------------------------------------ opening a file with several parts
+
+@pytest.fixture
+def empty_window():
+    QApplication.instance() or QApplication([])
+    window = MainWindow()
+    yield window
+    window._set_dirty(False)
+    window.close()
+
+
+def boxes_file(folder):
+    """An STL file holding two boxes apart: two parts to pick from."""
+    meshes = [print_mesh(part_from_shape(box, name="box")) for box in (Box(20, 20, 10), Pos(50, 0, 0) * Box(10, 10, 10))]
+    points = np.vstack([m.points for m in meshes])
+    triangles = np.vstack([meshes[0].triangles, meshes[1].triangles + len(meshes[0].points)])
+    path = folder / "boxes.stl"
+    write_stl(path, points, triangles, "boxes")
+    return path
+
+
+def test_opening_a_file_with_several_parts_asks_which_one(empty_window, tmp_path, monkeypatch):
+    asked = []
+
+    def pick(parent, file_name, bodies):
+        asked.append((file_name, [b.name for b in bodies]))
+        return bodies[1]
+
+    monkeypatch.setattr("printopt.app.pick_body", pick)
+    empty_window.open_file(boxes_file(tmp_path))
+    assert asked == [("boxes.stl", ["Body 1", "Body 2"])]
+    part = empty_window.part
+    assert part.name == "boxes body 2" and part.notes == [] and part.volume == pytest.approx(1000)
+    assert "Read from a mesh" in empty_window.part_label.text()
+
+
+def test_cancelling_the_pick_opens_nothing(empty_window, tmp_path, monkeypatch):
+    monkeypatch.setattr("printopt.app.pick_body", lambda *args: None)
+    empty_window.open_file(boxes_file(tmp_path))
+    assert empty_window.part is None
+
+
+def test_an_automated_run_opens_the_largest_part_without_asking(empty_window, tmp_path, monkeypatch):
+    monkeypatch.setattr("printopt.app.pick_body", lambda *args: pytest.fail("it asked"))
+    empty_window.interactive = False
+    empty_window.open_file(boxes_file(tmp_path))
+    assert empty_window.part.volume == pytest.approx(4000)
+    assert empty_window.part.notes == ["The file has 1 more body. Only the largest one was loaded."]
+
+
+def test_a_project_reopens_the_part_of_the_file_it_was_made_for(empty_window, tmp_path, monkeypatch):
+    monkeypatch.setattr("printopt.app.pick_body", lambda parent, name, bodies: bodies[1])
+    empty_window.open_file(boxes_file(tmp_path))
+    assert empty_window._write(tmp_path / "small box.printopt")
+    monkeypatch.setattr("printopt.app.pick_body", lambda *args: pytest.fail("it asked"))
+    other = MainWindow()
+    try:
+        other.open_file(tmp_path / "small box.printopt")
+        assert other.part.name == "boxes body 2" and other.part.volume == pytest.approx(1000)
+        assert other.part.notes == []
+    finally:
+        other._set_dirty(False)
+        other.close()
+
+
+def test_the_pick_lists_each_part_with_its_size(empty_window, tmp_path):
+    bodies = read_bodies(boxes_file(tmp_path))
+    dialog = BodyDialog("boxes.stl", bodies, empty_window)
+    assert [dialog.list.item(i).text() for i in range(2)] == [
+        "Body 1   ·   20.0 × 20.0 × 10.0 mm", "Body 2   ·   10.0 × 10.0 × 10.0 mm"]
+    assert dialog.chosen() is bodies[0]
+    dialog.list.setCurrentRow(1)
+    assert dialog.chosen() is bodies[1]
+
+
+def test_a_file_opens_on_a_thread_of_its_own_while_the_window_is_on_screen(empty_window, tmp_path, monkeypatch):
+    threads = []
+    real = read_bodies
+
+    def reading(path):
+        import threading
+        threads.append(threading.current_thread().name)
+        return real(path)
+
+    monkeypatch.setattr("printopt.app.read_bodies", reading)
+    problems = []
+    monkeypatch.setattr("printopt.app.QMessageBox.critical", lambda parent, title, text: problems.append(text))
+    empty_window.interactive = False
+    empty_window.show()  # offscreen: nothing shows up
+    empty_window.open_file(boxes_file(tmp_path))
+    assert threads == ["printopt-load"] and problems == []
+    assert empty_window.part.volume == pytest.approx(4000)
+
+    broken = tmp_path / "broken.stl"
+    broken.write_text("solid broken\n  facet normal 0 0 1\n")
+    empty_window.open_file(broken)
+    assert problems and "couldn't be read" in problems[0]
+    assert empty_window.part.volume == pytest.approx(4000)  # still the boxes

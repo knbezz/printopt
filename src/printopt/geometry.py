@@ -3,11 +3,15 @@
 A *face* is one CAD face. A *feature* is what the user clicks on: usually one face,
 but a hole split into several faces (or one going through both arms of a clevis)
 is a single feature, so one click selects the whole hole.
+
+This reads STEP files; formats.py opens the other files, and meshes.py works out the
+faces of a part read from a mesh (STL, 3MF and the like), which has no CAD faces.
 """
 
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -103,7 +107,7 @@ class Feature:
             lines.append(f"Faces {_direction_name(self.normal)}")
         lines.append(f"Area {self.area:.0f} mm²")
         if len(self.faces) > 1:
-            lines.append(f"Made of {len(self.faces)} CAD faces")
+            lines.append(f"Made of {len(self.faces)} faces")
         return lines
 
 
@@ -118,7 +122,7 @@ class TriMesh:
 class Part:
     name: str
     source: Path | None
-    shape: object                 # build123d Solid
+    shape: object                 # build123d Solid, or None for a part read from a mesh
     faces: list[FaceInfo]
     features: list[Feature]
     mesh: TriMesh
@@ -128,6 +132,8 @@ class Part:
     bbox_max: np.ndarray
     other_bodies: int = 0         # extra bodies in the file that were not loaded
     notes: list[str] = field(default_factory=list)
+    body: str | None = None       # which body of the file it is, when the file holds several
+    from_mesh: bool = False       # read from a mesh: its faces were worked out from the triangles
 
     @property
     def size(self) -> np.ndarray:
@@ -143,14 +149,11 @@ class Part:
 
 # ---------------------------------------------------------------- loading
 
-def load_part(path: str | Path) -> Part:
-    path = Path(path)
-    suffix = path.suffix.lower()
-    if suffix in (".step", ".stp"):
-        return load_step(path)
-    if suffix in (".stl", ".3mf"):
-        raise ValueError("STL and 3MF import aren't done yet. Export the part from Fusion as STEP for now.")
-    raise ValueError(f"Can't open {path.name}: expected a .step or .stp file.")
+def load_part(path: str | Path, body: str | None = None) -> Part:
+    """A part from any file printopt opens (see formats.load_part)."""
+    from .formats import load_part as load
+
+    return load(path, body)
 
 
 def load_step(path: str | Path) -> Part:
@@ -239,24 +242,21 @@ def _describe_face(index: int, face) -> FaceInfo:
     return info
 
 
-def _group_features(faces: list[FaceInfo], mesh: TriMesh) -> list[Feature]:
-    """Merge coaxial cylinder faces of the same radius into one feature; every other face is its own."""
-    groups: list[list[int]] = []
-    for f in faces:
-        if f.kind != "cylinder":
-            groups.append([f.index])
-            continue
-        for g in groups:
-            first = faces[g[0]]
-            if first.kind == "cylinder" and _same_cylinder(f, first):
-                g.append(f.index)
-                break
-        else:
-            groups.append([f.index])
-
+def _group_features(faces: list[FaceInfo], mesh: TriMesh, tol: float = 1e-3, axis_tol: float = 1e-6) -> list[Feature]:
+    """Merge coaxial cylinder faces of the same radius into one feature; every other face is its own.
+    Same means radii and axes within `tol` mm, and axes turned at most `axis_tol` (1 - cosine)."""
+    groups = _coaxial_groups(faces, tol, axis_tol)
     tri = mesh.points[mesh.triangles]
     tri_cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])  # length = 2 x triangle area
     tri_centroid = tri.mean(axis=1)
+    by_face = np.argsort(mesh.face_of_triangle, kind="stable")
+    bounds = np.searchsorted(mesh.face_of_triangle[by_face], np.arange(len(faces) + 1))
+
+    def triangles_of(group: list[int]) -> np.ndarray:
+        """The group's triangles, in order."""
+        if len(group) == 1:
+            return by_face[bounds[group[0]]:bounds[group[0] + 1]]
+        return np.sort(np.concatenate([by_face[bounds[i]:bounds[i + 1]] for i in group]))
 
     features = []
     for fid, group in enumerate(groups):
@@ -265,13 +265,14 @@ def _group_features(faces: list[FaceInfo], mesh: TriMesh) -> list[Feature]:
             m.feature = fid
         first = members[0]
         area = sum(m.area for m in members)
-        center, mean_normal = _surface_center_and_normal(group, mesh, tri_cross, tri_centroid)
+        tris = triangles_of(group)
+        center, mean_normal = _surface_center_and_normal(tris, tri_cross, tri_centroid)
         if first.kind == "cylinder":
             full = sum(m.sweep for m in members) >= _FULL_TURN
             dia = 2 * first.radius
             if full:
                 kind = "hole" if first.concave else "pin"
-                t0, t1 = _axial_range(mesh, group, first.axis_point, first.axis_dir)
+                t0, t1 = _axial_range(mesh, tris, first.axis_point, first.axis_dir)
                 depth, axial_range = t1 - t0, (t0, t1)
                 center = first.axis_point + (t0 + t1) / 2 * first.axis_dir
                 label = f"{'Hole' if kind == 'hole' else 'Pin'} Ø{_mm(dia)} mm"
@@ -303,28 +304,51 @@ def _group_features(faces: list[FaceInfo], mesh: TriMesh) -> list[Feature]:
     return features
 
 
-def _same_cylinder(a: FaceInfo, b: FaceInfo, tol: float = 1e-3) -> bool:
+def _coaxial_groups(faces: list[FaceInfo], tol: float = 1e-3, axis_tol: float = 1e-6) -> list[list[int]]:
+    """The faces' indices in groups: coaxial cylinder faces of the same radius together (see
+    _same_cylinder), every other face on its own."""
+    groups: list[list[int]] = []
+    # Cylinder groups by their first face's radius (in steps of tol), to compare a face only
+    # with the groups that could match: those one step either side.
+    by_radius: dict[tuple[bool, int], list[int]] = defaultdict(list)
+    for f in faces:
+        if f.kind != "cylinder":
+            groups.append([f.index])
+            continue
+        step = math.floor(f.radius / tol)
+        near = sorted(g for s in (step - 1, step, step + 1) for g in by_radius.get((f.concave, s), ()))
+        for g in near:
+            if _same_cylinder(f, faces[groups[g][0]], tol, axis_tol):
+                groups[g].append(f.index)
+                break
+        else:
+            by_radius[(f.concave, step)].append(len(groups))
+            groups.append([f.index])
+    return groups
+
+
+def _same_cylinder(a: FaceInfo, b: FaceInfo, tol: float = 1e-3, axis_tol: float = 1e-6) -> bool:
     if a.concave != b.concave or abs(a.radius - b.radius) > tol:
         return False
-    if abs(abs(float(np.dot(a.axis_dir, b.axis_dir))) - 1.0) > 1e-6:
+    if abs(abs(float(np.dot(a.axis_dir, b.axis_dir))) - 1.0) > axis_tol:
         return False
     offset = a.axis_point - b.axis_point
     off_axis = offset - np.dot(offset, b.axis_dir) * b.axis_dir
     return float(np.linalg.norm(off_axis)) < tol
 
 
-def _axial_range(mesh: TriMesh, face_ids: list[int], a: np.ndarray, d: np.ndarray) -> tuple[float, float]:
-    tris = mesh.triangles[np.isin(mesh.face_of_triangle, face_ids)]
+def _axial_range(mesh: TriMesh, triangles: np.ndarray, a: np.ndarray, d: np.ndarray) -> tuple[float, float]:
+    """How far along the axis these triangles start and end, from a."""
+    tris = mesh.triangles[triangles]
     if len(tris) == 0:
         return 0.0, 0.0
     t = (mesh.points[np.unique(tris)] - a) @ d
     return float(t.min()), float(t.max())
 
 
-def _surface_center_and_normal(face_ids, mesh: TriMesh, tri_cross, tri_centroid):
-    """A point on the surface near its middle, and its average outward direction."""
-    mask = np.isin(mesh.face_of_triangle, face_ids)
-    cross, centroids = tri_cross[mask], tri_centroid[mask]
+def _surface_center_and_normal(triangles: np.ndarray, tri_cross, tri_centroid):
+    """A point on these triangles near their middle, and their average outward direction."""
+    cross, centroids = tri_cross[triangles], tri_centroid[triangles]
     weights = np.linalg.norm(cross, axis=1)
     middle = (centroids * weights[:, None]).sum(axis=0) / max(weights.sum(), 1e-12)
     # The area-weighted middle can fall in a hole or off a curved surface; use the nearest spot on it.
@@ -373,8 +397,11 @@ def print_mesh(part: Part, linear: float = 0.01, angular: float = 0.1) -> TriMes
     around a curve per triangle (a 5.5 mm hole gets about 60 sides instead of 21). Each
     face has its own points, so the ones along face borders still need merging. Each
     triangle knows its CAD face, numbered as in part.faces (a copy of the shape lists its
-    faces in the same order)."""
+    faces in the same order). A part read from a mesh is printed as its own triangles."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    if part.shape is None:
+        return part.mesh
 
     occ = BRepBuilderAPI_Copy(part.shape.wrapped).Shape()  # meshing writes into the shape: leave the part's alone
     BRepMesh_IncrementalMesh(occ, linear, False, angular, True)

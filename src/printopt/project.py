@@ -385,11 +385,12 @@ def file_sha256(path: Path) -> str:
 
 
 def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict | None = None) -> None:
-    """Save the setup, pointing to the part's STEP file. `optimization` is an optimized
+    """Save the setup, pointing to the part's file (and which part of it, if it holds several:
+    part.body). `optimization` is an optimized
     result to keep with it (see optimize.result_record)."""
     path = Path(path)
     if part.source is None:
-        raise ValueError("The part has no STEP file to point to.")
+        raise ValueError("The part has no file to point to.")
     source = Path(part.source).resolve()
     try:
         relative = os.path.relpath(source, path.resolve().parent)
@@ -405,6 +406,7 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
             "file": relative or str(source),
             "file_absolute": str(source),
             "sha256": file_sha256(source),
+            **({"body": part.body} if part.body else {}),
         },
         "settings": {
             "safety_factor": setup.safety_factor,
@@ -454,7 +456,7 @@ def save_project(path: str | Path, part: Part, setup: Setup, optimization: dict 
 @dataclass
 class ProjectFile:
     data: dict
-    part_path: Path | None  # the STEP file, if it could be found
+    part_path: Path | None  # the part's file, if it could be found
 
 
 def read_project(path: str | Path) -> ProjectFile:

@@ -6,12 +6,13 @@ import copy
 import html
 import math
 import sys
+import threading
 from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QLocale, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, QLocale, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QImage, QKeyEvent, QKeySequence, QPainter
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -35,8 +36,10 @@ from .analysis import (
     AnalysisResult, InfillComparison, check, compare_signature, held_points, solve_signature, worst_of,
 )
 from .analysis_panel import AnalysisPanel, AnalysisThread, direction_lines, direction_title, factor, times
+from .body_dialog import pick_body
 from .choice import DirectionChoice
-from .geometry import Part, load_part, part_from_shape
+from .formats import CLOSED_SUFFIXES, PART_FILTERS, PART_SUFFIXES, load_part, part_of, patterns, read_bodies
+from .geometry import Part, part_from_shape
 from .history import SetupHistory
 from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, SOLID, TOP_LAYERS, InfillOption, infill_option
 from .materials import PLA_BASIC
@@ -53,7 +56,7 @@ from .viewer import BASE, EDGE_COLOR, PartView
 
 BUILD_VOLUME_MM = 256  # Bambu Lab P1S: 256 x 256 x 256 mm
 PROJECT_DIR = Path(__file__).resolve().parents[2]
-STEP_FILTER = "STEP files (*.step *.stp)"
+PARTS_FILTER = f"Parts ({patterns(PART_SUFFIXES)})"
 PROJECT_FILTER = f"printopt projects (*{FILE_SUFFIX})"
 PRINT_FILTERS = {".3mf": "3MF for Bambu Studio (*.3mf)", ".stl": "STL (*.stl)"}
 # For the label in the 3D view: shorter, and saying when the spot is inside, under the colors.
@@ -143,6 +146,7 @@ class MainWindow(QMainWindow):
         self._preview = None  # the shape so far, while the optimizer runs
         samples = PROJECT_DIR / "samples"
         self._last_dir = samples if samples.is_dir() else Path.home()
+        self.interactive = True  # automated runs never stop to ask which part of a file to open
 
         self.view = PartView(self)
         self.choice = DirectionChoice()  # in the view's place while picking a print direction
@@ -184,7 +188,7 @@ class MainWindow(QMainWindow):
         self.view.designHovered.connect(self._show_design_value)
         self.choice.picked.connect(self._direction_picked)
         self.choice.kept.connect(self._keep_direction)
-        self.statusBar().showMessage("Open a STEP file to start: File → Open (Ctrl+O), or drop one on the window.")
+        self.statusBar().showMessage("Open a part to start: File → Open (Ctrl+O), or drop its file on the window.")
         self.setAcceptDrops(True)
         QApplication.instance().installEventFilter(self)  # Ctrl+Z in number boxes: see eventFilter
         self._update_title()
@@ -294,20 +298,33 @@ class MainWindow(QMainWindow):
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open part or project", str(self._last_dir),
-            f"Parts and projects (*.step *.stp *{FILE_SUFFIX});;{STEP_FILTER};;{PROJECT_FILTER};;All files (*)",
+            f"Parts and projects ({patterns(PART_SUFFIXES)} *{FILE_SUFFIX});;" + ";;".join(PART_FILTERS)
+            + f";;{PROJECT_FILTER};;All files (*)",
         )
         if path:
             self._last_dir = Path(path).parent
             self.open_file(path)
 
     def open_file(self, path: str | Path):
+        """Open a project, or a part file: when the file holds several parts, ask which one."""
         path = Path(path)
         if path.suffix.lower() == FILE_SUFFIX:
             self.open_project(path)
-        elif self._maybe_save():
-            part = self._load_part(partial(load_part, path), path.name)
-            if part is not None:
-                self._apply(part, Setup(), None)
+            return
+        if not self._maybe_save():
+            return
+        bodies = self._load_part(partial(read_bodies, path), path.name)
+        if not bodies:
+            return
+        chosen = None
+        if len(bodies) > 1 and self.interactive:
+            chosen = pick_body(self, path.name, bodies)
+            if chosen is None:
+                self.statusBar().clearMessage()
+                return
+        part = self._load_part(partial(part_of, bodies, chosen), chosen.name if chosen else path.name)
+        if part is not None:
+            self._apply(part, Setup(), None)
 
     def open_sample(self, name: str):
         sample_file = PROJECT_DIR / "samples" / f"{name}.step"
@@ -331,11 +348,13 @@ class MainWindow(QMainWindow):
                 self, "Find the part",
                 f"The part file for this project wasn't found:\n{project.data['part'].get('file')}\n\nPlease point to it.",
             )
-            located, _ = QFileDialog.getOpenFileName(self, "Find the part", str(path.parent), STEP_FILTER)
+            located, _ = QFileDialog.getOpenFileName(self, "Find the part", str(path.parent),
+                                                     f"{PARTS_FILTER};;All files (*)")
             if not located:
                 return
             project.part_path = Path(located)
-        part = self._load_part(partial(load_part, project.part_path), project.part_path.name)
+        part = self._load_part(partial(load_part, project.part_path, project.data["part"].get("body")),
+                               project.part_path.name)
         if part is None:
             return
         setup, warnings = setup_from_project(project, part)
@@ -349,12 +368,13 @@ class MainWindow(QMainWindow):
         if record is not None:
             self.start_restore(record)
 
-    def _load_part(self, make_part, title: str) -> Part | None:
+    def _load_part(self, make_part, title: str):
+        """make_part() with a wait cursor; a problem shows in a message and gives None."""
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         self.statusBar().showMessage(f"Loading {title}…")
         QApplication.processEvents()
         try:
-            return make_part()
+            return self._in_background(make_part)
         except Exception as exc:  # show any load problem to the user instead of crashing
             self.statusBar().clearMessage()
             QApplication.restoreOverrideCursor()
@@ -363,6 +383,32 @@ class MainWindow(QMainWindow):
         finally:
             if QApplication.overrideCursor() is not None:
                 QApplication.restoreOverrideCursor()
+
+    def _in_background(self, work):
+        """work() on a thread of its own, so the window keeps drawing while a big file opens
+        (clicks and keys wait). Its result, or what it raised. Without the window on screen
+        (as in tests), just work()."""
+        if not self.isVisible():
+            return work()
+        done = {}
+
+        def run():
+            try:
+                done["result"] = work()
+            except BaseException as exc:  # noqa: BLE001 - raised again below, on this thread
+                done["error"] = exc
+
+        thread = threading.Thread(target=run, name="printopt-load", daemon=True)
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.timeout.connect(lambda: None if thread.is_alive() else loop.quit())
+        thread.start()
+        timer.start(30)
+        loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        timer.stop()
+        if "error" in done:
+            raise done["error"]
+        return done["result"]
 
     def _apply(self, part: Part, setup: Setup, project_path: Path | None):
         self.stop_analysis(wait=True)
@@ -395,6 +441,8 @@ class MainWindow(QMainWindow):
             f"Weight in {PLA_BASIC.name}: {grams:.1f} g if printed solid",
             f"Holes: {len(part.features_of_kind('hole'))} · Faces: {len(part.faces)}",
         ]
+        if part.from_mesh:
+            lines.append(f"<span style='color:{MUTED}'>Read from a mesh: its faces were worked out from the triangles.</span>")
         if max(sx, sy, sz) > BUILD_VOLUME_MM:
             lines.append(f"<span style='color:#b45309'>Bigger than the P1S build volume ({BUILD_VOLUME_MM} mm).</span>")
         lines += [f"<span style='color:#b45309'>{html.escape(n)}</span>" for n in part.notes]
@@ -414,6 +462,8 @@ class MainWindow(QMainWindow):
             return False
         if self.project_path is not None:
             suggestion = self.project_path
+        elif self.part.source is not None and self.part.body:  # one part of a file holding several
+            suggestion = Path(self.part.source).parent / f"{self.part.name}{FILE_SUFFIX}"
         elif self.part.source is not None:
             suggestion = Path(self.part.source).with_suffix(FILE_SUFFIX)
         else:
@@ -1146,14 +1196,17 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ drag and drop, closing
 
+    # Dropping one of these opens it; a closed format (a Fusion .f3d, say) says what to export instead.
+    DROPPABLE = (*PART_SUFFIXES, *CLOSED_SUFFIXES, FILE_SUFFIX)
+
     def dragEnterEvent(self, event):
-        if any(Path(u.toLocalFile()).suffix.lower() in (".step", ".stp", FILE_SUFFIX) for u in event.mimeData().urls()):
+        if any(Path(u.toLocalFile()).suffix.lower() in self.DROPPABLE for u in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
         for url in event.mimeData().urls():
             path = Path(url.toLocalFile())
-            if path.suffix.lower() in (".step", ".stp", FILE_SUFFIX):
+            if path.suffix.lower() in self.DROPPABLE:
                 self.open_file(path)
                 break
 
@@ -1209,6 +1262,7 @@ def run(path: str | None = None, screenshot: str | None = None, select: list[int
     window = MainWindow()
     window.resize(1440, 920)
     automated = bool(screenshot or export)
+    window.interactive = not automated
     if automated:
         keep_out_of_the_way(window)
     window.show()

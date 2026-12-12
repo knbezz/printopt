@@ -43,7 +43,7 @@ Or open the sample project, which has supports, loads and two load cases set up:
 
 ## Using it
 
-- **Open a part:** File → Open part or project (Ctrl+O), or drop a `.step` file on the window. In Fusion, export with File → Export → STEP.
+- **Open a part:** File → Open (Ctrl+O), or drop the file on the window. STEP keeps the real faces (in Fusion: File → Export → STEP), and so does IGES. STL, 3MF (Bambu Studio projects too), OBJ, PLY and AMF files open too, and zip files of them: then the holes, flats and rounded edges are worked out from the triangles, and simple faults in the mesh are fixed. When a file holds several parts, you pick one. Fusion's own .f3d files and other CAD programs' own formats can't be read: export STEP.
 - **Select:** click a face. Ctrl+click adds more or removes one. Click empty space to clear. A hole is selected as a whole, even when it's made of several CAD faces.
 - **Move around** (as in Fusion): middle-drag to pan, Shift+middle-drag to orbit around the point you grab (up stays up), scroll to zoom toward the cursor, Ctrl+Shift+middle-drag to zoom, double-click the middle button to fit.
 - **ViewCube** (top right): click a face, edge or corner to look from there, drag it to orbit, the house goes home. Looking straight at a face, the triangles step to the next face and the curved arrows turn the view. Right-click it for perspective or orthographic. On the Print and Optimize tabs its TOP is the printer's: it looks straight down at the plate.
@@ -112,15 +112,18 @@ Open the file in Bambu Studio as a project: File → Open Project, or drop it on
 
 ### Project files
 
-Ctrl+S saves the setup as a `.printopt` file next to the part. It stores the path to the STEP file, not a copy. If you change the part in Fusion and export it again, the project still opens: faces are found again by their shape and position, and you get a list of anything that changed or went missing.
+Ctrl+S saves the setup as a `.printopt` file next to the part. It stores the path to the part's file (and which part, if the file holds several), not a copy. If you change the part in Fusion and export it again, the project still opens: faces are found again by their shape and position, and you get a list of anything that changed or went missing.
 
-The optimized shape is saved too. Opening the project rebuilds and checks it again in a few seconds. If the STEP file changed since, the saved shape is left out. Spots picked on the Print tab are saved with the walls and infill, and infill areas with the other surfaces.
+The optimized shape is saved too. Opening the project rebuilds and checks it again in a few seconds. If the part's file changed since, the saved shape is left out. Spots picked on the Print tab are saved with the walls and infill, and infill areas with the other surfaces.
 
 ## Code layout
 
 | File | What it does |
 |---|---|
-| `src/printopt/geometry.py` | Loads STEP, finds faces and features (holes, flats, fillets), meshes for display |
+| `src/printopt/formats.py` | Opening part files: STEP, IGES, STL, 3MF, OBJ, PLY, AMF and zips, the parts in each, and what closed formats say |
+| `src/printopt/geometry.py` | The part: CAD faces and features (holes, flats, fillets) from a STEP or IGES shape, meshes for display |
+| `src/printopt/meshes.py` | Parts from meshes: fixing the triangles, splitting them into parts, working out holes, flats and rounded edges |
+| `src/printopt/body_dialog.py` | Picking one part from a file that holds several |
 | `src/printopt/project.py` | The setup (supports, loads, load cases, surfaces), its rules, and project files |
 | `src/printopt/overlays.py` | Colors and arrows that show the setup in the 3D view, the layer lines, and the surface and colors of optimized shapes |
 | `src/printopt/setup_panel.py` | The Setup tab: buttons, load cases, the list and the editors |

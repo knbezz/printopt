@@ -1,4 +1,4 @@
-"""Start the app:  python -m printopt [part.step]"""
+"""Start the app:  python -m printopt [part file or project]"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="printopt", description="Make 3D printed parts stronger.")
-    parser.add_argument("file", nargs="?", help="STEP file or .printopt project to open")
+    parser.add_argument("file", nargs="?", help="part file (STEP, STL, 3MF...) or .printopt project to open")
     parser.add_argument("--sample", choices=["bracket", "clevis"], help="open a built-in sample part")
     # For automated testing:
     parser.add_argument("--screenshot", help=argparse.SUPPRESS)
