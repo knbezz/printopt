@@ -3,6 +3,7 @@
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from printopt import navigation as nav
 from printopt.viewcube import cube_mesh, label_meshes
@@ -116,6 +117,48 @@ def test_the_viewcube_has_26_spots_each_looking_from_its_own_side():
             assert abs(direction @ up) < 1e-12 and np.linalg.norm(up) == pytest.approx(1.0)
     assert np.allclose(nav.frame("+Y") @ nav.TOP, (0, 1, 0)) and np.allclose(nav.frame("+Y") @ nav.FRONT, (0, 0, 1))
     assert np.linalg.det(nav.frame("+Y")) == pytest.approx(1.0)  # turned, not mirrored
+
+
+def test_the_axes_can_be_any_turn():
+    # Like the part's on the printer: its up is the printer's, and TOP looks down at the plate.
+    turn = Rotation.from_euler("xyz", [30, -50, 110], degrees=True).as_matrix()
+    assert np.allclose(nav.frame(turn), turn)
+    up = turn @ nav.TOP
+    direction, screen_up = nav.region_view((0, 0, 1), turn)
+    assert np.allclose(direction, up) and np.allclose(screen_up, -(turn @ nav.FRONT))  # the back at the top
+    assert nav.facing(nav.camera(50 * up, (0, 0, 0), screen_up), turn) == (0, 0, 1)
+    cam = nav.camera(turn @ np.array([60, -70, 40]), (0, 0, 0), up)
+    for dx, dy in ((40, 0), (13, -22), (-70, 35)):
+        cam = nav.orbit(cam, (0, 0, 0), turn, dx, dy)
+        assert abs(cam.right @ up) < 1e-9 and cam.up @ up > 0  # level with the axes, and upright
+    iso, iso_up = nav.standard_view("iso", turn)
+    assert np.allclose(turn.T @ iso, np.array([1, -1, 1]) / np.sqrt(3)) and iso_up @ up > 0
+
+
+def test_a_camera_carried_to_new_axes_sees_them_as_it_saw_the_old():
+    start, end = nav.frame("+Z"), Rotation.from_euler("zx", [35, -90], degrees=True).as_matrix()
+    center = np.array([20.0, 0.0, 15.0])
+    cam = nav.camera((120, -80, 90), (25, 5, 10), (0, 0, 1), parallel_scale=40.0)
+    moved = nav.carried(cam, start, end, center)
+    for before, after in ((cam.position - center, moved.position - center), (cam.focal - center, moved.focal - center),
+                          (cam.up, moved.up)):
+        assert np.allclose(start.T @ before, end.T @ after)
+    assert moved.parallel_scale == cam.parallel_scale
+    back = nav.carried(moved, end, start, center)
+    assert np.allclose(back.position, cam.position) and np.allclose(back.up, cam.up)
+
+
+def test_axes_blend_as_a_camera_carried_along_turns():
+    start, end = nav.frame("+Z"), nav.frame("+Y")
+    assert np.allclose(nav.blend_axes(start, end, 0), start) and np.allclose(nav.blend_axes(start, end, 1), end)
+    assert np.allclose(nav.blend_axes(start, end, 0.5) @ nav.TOP, np.array([0, 1, 1]) / np.sqrt(2))
+    # Part way, the camera sees the axes part way as it saw them: the plate stays put on the screen.
+    cam = nav.camera((100, -100, 80), (0, 0, 0), nav.view_up((100, -100, 80), "+Z"))  # as VTK keeps it, square
+    target = nav.carried(cam, start, end, (0, 0, 0))
+    for t in (0.3, 0.7):
+        between, axes = nav.blend(cam, target, t), nav.blend_axes(start, end, t)
+        assert np.allclose(axes.T @ (between.position - between.focal), start.T @ (cam.position - cam.focal))
+        assert np.allclose(axes.T @ between.up, start.T @ cam.up)
 
 
 def test_turning_to_a_view_blends_evenly():

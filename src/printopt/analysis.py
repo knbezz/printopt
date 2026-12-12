@@ -44,7 +44,7 @@ from .infill import (
 )
 from .materials import PLA_BASIC, Material
 from .project import LoadCase, Load, Setup, bolt_hold, load_direction, torque_axis
-from .strength import INFILL, MODE_NAMES, failure_index, failure_indexes
+from .strength import INFILL, MODE_NAMES, failure_index, failure_indexes, index_bounds
 from .voxels import VoxelModel, corner_weights, voxel_size_for, voxelize
 
 __all__ = ["AnalysisError", "AnalysisResult", "CaseCheck", "CaseResult", "InfillChoice", "InfillComparison",
@@ -585,7 +585,13 @@ def holds_in_directions(result: AnalysisResult, ups, material: Material = PLA_BA
     """How many times its load each case holds (CaseCheck.holds, as check() finds it) for
     many print directions at once: (k, cases) for directions `ups` (k, 3). Only the
     numbers, without the weakest spot or the color map, so a few hundred directions take
-    seconds. `progress(fraction)` reports how far it is; `should_stop()` stops it."""
+    seconds. `progress(fraction)` reports how far it is; `should_stop()` stops it.
+
+    It only works out the failure index around the corners that could be the weakest in some
+    direction (see strength.index_bounds): one is the weakest at most as far as its voxels
+    could go any way, and some corner gets as far as its voxels' check along the layers in
+    every direction. Usually that's a small part of the part, so it's many times quicker,
+    and the numbers come out the same."""
     stop = should_stop or (lambda: False)
     report = progress or (lambda fraction: None)
     ups = np.atleast_2d(np.asarray(ups, dtype=float))
@@ -600,15 +606,25 @@ def holds_in_directions(result: AnalysisResult, ups, material: Material = PLA_BA
     holds = np.full((len(ups), len(result.cases)), np.inf)
     if not counted.any():
         return holds
-    chunk = max(1, int(2e6 // max(model.n_elements, 1)))  # directions at a time: keeps memory low
-    steps = len(result.cases) * len(range(0, len(ups), chunk))
+    narrowed = []  # for each case: the corners worth checking, and the voxels around them
+    for case in result.cases:
+        floor, ceiling = index_bounds(case.stress, material)
+        lowest_peak = (spread @ floor / plastic).max()
+        could = (spread @ ceiling / plastic) >= lowest_peak * (1.0 - 1e-9)  # a hair under: rounding
+        if not could.any():  # (only if the stresses aren't numbers)
+            could[:] = True
+        rows = spread[could]
+        needed = np.unique(rows.indices)
+        narrowed.append((case.stress[needed], rows[:, needed], plastic[could]))
+    chunks = [max(1, int(2e6 // max(len(stress), 1))) for stress, _rows, _plastic in narrowed]  # keeps memory low
+    steps = sum(len(range(0, len(ups), chunk)) for chunk in chunks)
     done = 0
-    for c, case in enumerate(result.cases):
+    for c, ((stress, rows, near), chunk) in enumerate(zip(narrowed, chunks)):
         for start in range(0, len(ups), chunk):
             if stop():
                 raise Stopped()
-            index = failure_indexes(case.stress, ups[start:start + chunk], material)
-            peak = (spread @ index / plastic[:, None]).max(axis=0)
+            index = failure_indexes(stress, ups[start:start + chunk], material)
+            peak = (rows @ index / near[:, None]).max(axis=0)
             with np.errstate(divide="ignore"):
                 holds[start:start + chunk, c] = np.where(peak > 0, 1.0 / peak, np.inf)
             done += 1

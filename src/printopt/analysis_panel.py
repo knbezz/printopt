@@ -9,7 +9,7 @@ import math
 import threading
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QProgressBar,
@@ -47,10 +48,8 @@ from .infill import (
 )
 from .orientation import (
     APART,
-    BALANCED,
     SHOWN,
     SMOOTH_OUT,
-    TIE,
     TOO_BIG,
     DirectionSearch,
     PrintDirection,
@@ -116,6 +115,36 @@ def area_cm2(mm2: float) -> str:
     return f"{cm2:.1f} cm²" if cm2 < 10 else f"{cm2:.0f} cm²"
 
 
+def more(share: float) -> str:
+    """How much more, like 11% or 0.4%."""
+    return f"{share:.0%}" if share >= 0.01 else f"{share:.1%}"
+
+
+def direction_lines(d: PrintDirection, search: DirectionSearch, part: Part, model_up: str) -> tuple[str, str]:
+    """Words for a print direction the search found: which way and what's on the bed, then
+    how it does."""
+    where = describe_direction(d.up, model_up)
+    if search.stands(d):
+        where += f": {part.features[d.bed_face].label} on the bed"
+    else:
+        where += ": on an edge or a corner, so it needs a brim and supports to stay up"
+    supports = f"supports {area_cm2(d.supports)}" if d.supports >= 5.0 else "no supports"
+    return where, f"holds {times(d.holds)}, needs {factor(d.required)} · {supports} · {d.height:.0f} mm tall"
+
+
+def direction_title(d: PrintDirection, search: DirectionSearch) -> str:
+    """What a direction is among the suggestions, when the strongest of all balances on an
+    edge: "Strongest on a face", or "Strongest overall" and how much more it holds. Else ""."""
+    on_face, overall = search.on_face, search.overall
+    if overall is None or on_face is None:
+        return ""
+    if d is on_face:
+        return "Strongest on a face"
+    if d is overall:
+        return f"Strongest overall: holds {more(overall.ratio / on_face.ratio - 1.0)} more"
+    return ""
+
+
 def print_time(seconds: float) -> str:
     """A print time, like 25 min or 2 h 05 min."""
     minutes = max(int(round(seconds / 60.0)), 1)
@@ -131,6 +160,49 @@ SPOTS_ITEM = "solid spots"  # the Infill setting's item for the infill picked wi
 CUSTOM_ITEM = "custom"      # the Infill setting's "Custom…" item, before you've made your own
 UNTESTED = (f"Below {TESTED_FROM:.0%} infill the strength is a guess: the published tests went down to "
             f"{TESTED_FROM:.0%}.")
+
+
+def settle(widget: QWidget) -> None:
+    """Lay out what holds `widget` once more, after Qt is done with what's pending. A form
+    can keep its rows where its first look put them when a wrapping label and a list next to
+    it show up or change height (the note under the suggestions was drawn over the list),
+    until something else lays it out again."""
+    def again():
+        holder = widget.parentWidget()
+        layout = holder.layout() if holder is not None else None
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+    QTimer.singleShot(0, widget, again)
+
+
+class WrappedList(QListWidget):
+    """A list whose rows wrap at its width, made as tall as they are, so it never scrolls.
+    (A plain list's size hints take rows as if they didn't wrap.)"""
+
+    def __init__(self):
+        super().__init__()
+        self.setWordWrap(True)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def fit(self) -> None:
+        """As tall as the rows, wrapped at the width it has now."""
+        if self.count() == 0:
+            return
+        self.doItemsLayout()
+        first = self.visualItemRect(self.item(0))
+        last = self.visualItemRect(self.item(self.count() - 1))
+        height = last.bottom() - first.top() + 1 + 2 * self.spacing() + 2 * self.frameWidth() + 2
+        if height != self.minimumHeight() or height != self.maximumHeight():
+            self.setFixedHeight(height)
+            settle(self)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.fit()  # the rows wrap differently
 
 
 class AnalysisThread(QThread):
@@ -224,8 +296,7 @@ class AnalysisPanel(QWidget):
                                     "current Fine results. Then compare walls and infill for the direction you pick.")
         self.find_button.clicked.connect(self.findRequested)
         form.addRow(self.find_button)
-        self.directions_list = QListWidget()
-        self.directions_list.setWordWrap(True)
+        self.directions_list = WrappedList()
         self.directions_list.setToolTip("Click one to print that way.")
         self.directions_list.currentRowChanged.connect(self._on_direction)
         form.addRow(self.directions_list)
@@ -301,8 +372,7 @@ class AnalysisPanel(QWidget):
                                        "detail: about half a minute each for a part like the sample bracket.")
         self.compare_button.clicked.connect(self.compareRequested)
         form.addRow(self.compare_button)
-        self.infill_list = QListWidget()
-        self.infill_list.setWordWrap(True)
+        self.infill_list = WrappedList()
         self.infill_list.setToolTip("Click one to print with it.")
         self.infill_list.currentRowChanged.connect(self._on_infill_row)
         form.addRow(self.infill_list)
@@ -465,29 +535,25 @@ class AnalysisPanel(QWidget):
             self.directions_list.addItem(QListWidgetItem(_status_icon(d.ratio >= 1.0), self._direction_text(d)))
         self._building = False
         self.directions_list.setVisible(bool(suggestions))
-        if suggestions:
-            rows = sum(self.directions_list.sizeHintForRow(i) for i in range(len(suggestions)))
-            self.directions_list.setFixedHeight(rows + 2 * self.directions_list.frameWidth() + 2)
+        self.directions_list.fit()
         if search is None:
             note = f"<span style='color:{MUTED}'>{html.escape(message)}</span>" if message else ""
         else:
             note = self._directions_note(search)
         self.directions_note.setText(note)
         self.directions_note.setVisible(bool(note))
+        settle(self.directions_note)
         self._select_direction()
 
     def _direction_text(self, d: PrintDirection) -> str:
-        """Two lines: the direction and what's on the bed, then how it does."""
-        where = describe_direction(d.up, self.setup.up_axis)
-        if self._search.stands(d):
-            where += f": {self.part.features[d.bed_face].label} on the bed"
-        else:
-            where += ": on an edge or a corner, so it needs a brim and supports to stay up"
-        supports = f"supports {area_cm2(d.supports)}" if d.supports >= 5.0 else "no supports"
-        return f"{where}\nholds {times(d.holds)}, needs {factor(d.required)} · {supports} · {d.height:.0f} mm tall"
+        """Two lines: the direction and what's on the bed, then how it does; with a line on
+        top for the strongest on a face and the strongest overall (see direction_title)."""
+        title = direction_title(d, self._search)
+        where, how = direction_lines(d, self._search, self.part, self.setup.up_axis)
+        return f"{title}\n{where}\n{how}" if title else f"{where}\n{how}"
 
     def _directions_note(self, search: DirectionSearch) -> str:
-        """Under the suggestions: what was checked and left out."""
+        """Under the suggestions: what was checked and left out, and how one gets picked."""
         checked = len(search.directions)
         out = []
         for reason, why in ((SMOOTH_OUT, "a smooth face would overhang"), (TOO_BIG, "it wouldn't fit the printer")):
@@ -498,25 +564,27 @@ class AnalysisPanel(QWidget):
         if not search.suggestions:
             return (f"<span style='color:{WARNING}'>None of the {checked} directions checked work.{left_out} "
                     f"Try a bigger overhang limit, or fewer smooth faces.</span>")
-        lines = [f"Checked {checked} directions.{left_out}"]
+        lines = [f"Checked {checked} directions, the strongest fine-tuned.{left_out}"]
         allowed = [d for d in search.directions if not d.ruled_out]
         best = max(d.ratio for d in allowed)
         if math.isfinite(best) and sum(d.ratio >= 0.99 * best for d in allowed) >= len(allowed) / 2:
             lines.append("Most directions are about as strong for this part, so supports, height and the base decided.")
-        on_face = max((d.ratio for d in allowed if search.stands(d)), default=None)
-        balanced = [d.ratio for d in allowed  # left out for balancing on an edge or a corner
-                    if on_face is not None and not search.stands(d) and d.ratio <= BALANCED * on_face]
-        if balanced and on_face < TIE * max(balanced):  # clearly stronger, but not by enough
-            lines.append(f"Balanced on an edge or a corner it's up to {max(balanced) / on_face - 1.0:.0%} stronger, "
-                         f"but it would need a brim and supports to stay up, so that's only suggested from "
-                         f"{BALANCED - 1.0:.0%} stronger.")
+        on_face, overall = search.on_face, search.overall
+        if overall is not None and on_face is not None and search.choice is None:
+            lines.append(f"Balanced on an edge or a corner it's only {more(overall.ratio / on_face.ratio - 1.0)} "
+                         "stronger, too close to call.")
+        balanced = any(not search.stands(d) and d is not overall for d in allowed)
         if len(search.suggestions) < SHOWN and len(allowed) > len(search.suggestions):
             others = (f"within {APART:g}° of these, no better on any count, or balanced on an edge or a corner"
                       if balanced else f"within {APART:g}° of these, or no better on any count")
             lines.append(f"The others are {others}.")
         if not infill_option(self.setup.infill).solid:
             lines.append("These are for printing it solid: with walls and infill it holds less.")
-        lines.append("Click one to print that way.")
+        if search.choice is not None:
+            lines.append("When they're found, the first two show side by side in the 3D view to pick one. "
+                         "Click a row to print that way.")
+        else:
+            lines.append("The first one is picked when they're found. Click another to print that way.")
         return f"<span style='color:{MUTED}'>{html.escape(' '.join(lines), quote=False)}</span>"
 
     def show_infill(self, rows: list[tuple[InfillChoice, CaseCheck | None]] | None, message: str = "",
@@ -548,8 +616,7 @@ class AnalysisPanel(QWidget):
         self._building = False
         self.infill_list.setVisible(bool(rows))
         if rows:
-            height = sum(self.infill_list.sizeHintForRow(i) for i in range(len(rows)))
-            self.infill_list.setFixedHeight(height + 2 * self.infill_list.frameWidth() + 2)
+            self.infill_list.fit()
             note = (f"Gyroid infill, with {TOP_LAYERS} solid layers under the top and {BOTTOM_LAYERS} over the "
                     "bottom. Print times are rough, without heating up. Click one to print with it.")
             spotted = [choice.spots for choice, _worst in rows if choice.spots is not None]
@@ -584,6 +651,7 @@ class AnalysisPanel(QWidget):
         else:
             self.infill_note.setText(f"<span style='color:{MUTED}'>{html.escape(message)}</span>" if message else "")
         self.infill_note.setVisible(bool(rows or message))
+        settle(self.infill_note)
         self._select_infill()
 
     def _select_infill(self) -> None:
@@ -649,9 +717,19 @@ class AnalysisPanel(QWidget):
     def _on_direction(self, row: int) -> None:
         if self._building or self._search is None or not 0 <= row < len(self._search.suggestions):
             return
-        self._set_print_up(self._search.suggestions[row].up)
+        self.use_direction(self._search.suggestions[row].up)
+
+    def use_direction(self, up) -> bool:
+        """Print with `up` pointing up, as a click on a suggestion does (Find best direction
+        picks the first this way). Returns whether that changed the print direction: only
+        then is it an edit."""
+        up = np.asarray(up, dtype=float)
+        if np.allclose(up / np.linalg.norm(up), self.setup.print_up_vector(), atol=1e-9):
+            return False
+        self._set_print_up(up)
         self.refresh()
         self.changed.emit()
+        return True
 
     def _on_overhang(self, value: float) -> None:
         if not self._building:

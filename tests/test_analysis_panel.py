@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 from printopt import analysis, samples
 from printopt.analysis import AnalysisResult, CaseCheck, CaseResult, InfillChoice, InfillComparison, worst_of
 from printopt.analysis_panel import (
-    CUSTOM_ITEM, PRINT_SIDES, SPOTS_ITEM, UNTESTED, AnalysisPanel, AnalysisThread, print_time,
+    CUSTOM_ITEM, PRINT_SIDES, SPOTS_ITEM, UNTESTED, AnalysisPanel, AnalysisThread, WrappedList, print_time,
 )
 from printopt.geometry import part_from_shape
 from printopt.infill import OPTIONS, PrintPlan, SolidSpots, custom_option
@@ -199,6 +199,7 @@ def test_suggested_print_directions(panel, bracket):
     ]
     note = panel.directions_note.text()
     assert "Checked 3 directions" in note and "1 because a smooth face would overhang" in note
+    assert "The first one is picked when they're found. Click another" in note
     assert not panel.directions_list.isHidden() and panel.directions_list.currentRow() == 0  # printing that way
     assert panel.edits == []  # showing them changes nothing
 
@@ -214,17 +215,50 @@ def test_suggested_print_directions(panel, bracket):
     assert panel.directions_list.isHidden() and "The setup changed." in panel.directions_note.text()
 
 
-def test_the_note_says_when_balancing_on_an_edge_would_be_stronger(panel, bracket):
+def test_using_a_direction_is_an_edit_only_when_it_turns_the_part(panel):
+    assert not panel.use_direction([0.0, 0.0, 2.0])  # printed that way already: as modeled
+    assert panel.setup.print_up is None and panel.edits == []
+    assert panel.use_direction([0.0, 1.0, 0.0])
+    assert panel.setup.print_up == (0.0, 1.0, 0.0) and panel.side_combo.currentText() == "+Y up"
+    assert panel.edits == [1]
+    assert not panel.use_direction([0.0, 1.0, 0.0]) and panel.edits == [1]
+
+
+def test_the_strongest_on_a_face_and_the_strongest_overall(panel, bracket):
     upright = PrintDirection(np.array([0.0, 0.0, 1.0]), 4.6, 3.0, "Weight", 0.0, 45.0, 2350.0, flat(bracket, [0, 0, -1]))
     tilted = PrintDirection(np.array([0.0, 0.5, np.sqrt(0.75)]), 5.4, 3.0, "Weight", 700.0, 60.0, 0.0, None)
-    panel.show_directions(DirectionSearch([upright], [upright, tilted], "signature", standing=100.0))
+    panel.show_directions(DirectionSearch([upright, tilted], [upright, tilted], "signature", standing=100.0))
+    rows = [panel.directions_list.item(i).text() for i in range(panel.directions_list.count())]
+    bottom = bracket.features[flat(bracket, [0, 0, -1])].label
+    assert rows == [
+        f"Strongest on a face\n+Z up (as modeled): {bottom} on the bed\nholds 4.6×, needs 3× · no supports · 45 mm tall",
+        "Strongest overall: holds 17% more\n+Z up, tilted 30° toward +Y: on an edge or a corner, so it needs a brim "
+        "and supports to stay up\nholds 5.4×, needs 3× · supports 7.0 cm² · 60 mm tall",
+    ]
     note = panel.directions_note.text()
-    assert "Balanced on an edge or a corner it's up to 17% stronger" in note and "from 25% stronger" in note
-    assert "or balanced on an edge or a corner." in note  # why the list is short
+    assert "the first two show side by side in the 3D view to pick one" in note and "too close" not in note
+    assert panel.edits == []  # showing them picks nothing
 
-    about_as_strong = PrintDirection(np.array([0.0, 0.5, np.sqrt(0.75)]), 4.8, 3.0, "Weight", 700.0, 60.0, 0.0, None)
-    panel.show_directions(DirectionSearch([upright], [upright, about_as_strong], "signature", standing=100.0))
-    assert "stronger" not in panel.directions_note.text()
+    close = PrintDirection(np.array([0.0, 0.5, np.sqrt(0.75)]), 4.64, 3.0, "Weight", 700.0, 60.0, 0.0, None)
+    panel.show_directions(DirectionSearch([upright, close], [upright, close], "signature", standing=100.0))
+    note = panel.directions_note.text()
+    assert "only 0.9% stronger, too close to call" in note and "The first one is picked" in note
+
+
+def test_a_list_is_as_tall_as_its_rows_wrapped(panel):
+    rows = WrappedList()
+    rows.resize(160, 40)
+    rows.show()
+    rows.addItem("A row long enough to wrap onto a few lines in a list this narrow, and then some more")
+    rows.addItem("Short")
+    rows.fit()
+    QApplication.processEvents()  # (the list lays out its rows again later)
+    assert rows.verticalScrollBar().maximum() == 0  # all of it shows: it doesn't scroll
+    narrow = rows.height()
+    rows.resize(600, narrow)  # wider, so fewer lines
+    QApplication.processEvents()
+    assert rows.height() < narrow and rows.verticalScrollBar().maximum() == 0
+    rows.close()
 
 
 def test_layer_lines_can_be_turned_off(panel):

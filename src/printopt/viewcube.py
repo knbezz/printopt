@@ -169,7 +169,7 @@ class ViewCube:
     def __init__(self, render_window, renderer, layer: int):
         self.window = render_window
         self.main = renderer
-        self.up_axis = "+Z"
+        self.axes = np.eye(3)  # see set_axes
         self.renderer = vtkRenderer()
         self.renderer.SetLayer(layer)
         self.renderer.SetInteractive(False)
@@ -223,7 +223,7 @@ class ViewCube:
         for name, (start, end) in ROLL_ARCS.items():
             self._add_control(Hit("roll", name=name), _arc(start, end))
         self._show_controls()  # the arrows only show looking straight at a face
-        self.set_up_axis("+Z")
+        self.set_axes("+Z")
 
     def _add_control(self, hit: Hit, shapes: list[pv.PolyData], always: bool = False) -> None:
         actors = []
@@ -246,11 +246,12 @@ class ViewCube:
 
     # ------------------------------------------------------------ following the view
 
-    def set_up_axis(self, up_axis: str) -> None:
-        """Label the cube for the model's up axis: its TOP is the model's top."""
-        self.up_axis = up_axis
+    def set_axes(self, axes) -> None:
+        """Label the cube for the view's axes (see navigation.frame): its TOP is the model's
+        top, or the printer's when the part is shown on the plate."""
+        self.axes = nav.frame(axes)
         matrix = np.eye(4)
-        matrix[:3, :3] = nav.frame(up_axis)
+        matrix[:3, :3] = self.axes
         for actor in (self.cube, self.labels, self.outline):
             actor.user_matrix = matrix
 
@@ -274,7 +275,7 @@ class ViewCube:
         camera.SetPosition(*(-cam.direction * 10.0))
         camera.SetViewUp(*cam.up)
         camera.SetClippingRange(5.0, 15.0)
-        facing = nav.facing(cam, self.up_axis)
+        facing = nav.facing(cam, self.axes)
         if facing != self.facing:
             self.facing = facing
             self._show_controls()

@@ -15,7 +15,8 @@ from printopt.geometry import part_from_shape, print_mesh
 from printopt.infill import OPTIONS, InfillArea, SolidSpots
 from printopt.output import (
     CORE_NAMESPACE, MODEL_SETTINGS, PLATE, FinishedShape, ShapeError, area_shape, bambu_settings, finished_shape,
-    fits_plate, infill_areas, part_as_is, part_solid, placed_on_plate, plate_spin, print_rotation, solid_of,
+    fits_plate, infill_areas, part_as_is, part_solid, placed_on_plate, plate_spin, plate_turn, print_rotation,
+    solid_of,
     spot_blobs, thin_spots, write_print_file,
 )
 from printopt.project import Setup, Zone
@@ -453,6 +454,21 @@ def test_turning_a_part_on_the_plate_to_fit():
     assert 0.0 < plate_spin(box_corners(300, 10, 10)) < np.pi / 2  # fits corner to corner
     assert plate_spin(box_corners(10, 10, 300)) is None  # too tall
     assert plate_spin(box_corners(400, 10, 10)) is None  # too long even corner to corner
+
+
+def test_the_turn_onto_the_plate(bracket):
+    from printopt import navigation as nav
+
+    # As modeled it's no turn at all, for "Z is up" and "Y is up" alike: the 3D view shows the
+    # part the same on the Print tab as on the Setup tab.
+    assert np.allclose(plate_turn(bracket.mesh.points, (0, 0, 1)).T, nav.frame("+Z"))
+    assert np.allclose(plate_turn(bracket.mesh.points, (0, 1, 0)).T, nav.frame("+Y"))
+    # Turned to fit, it's the turn placed_on_plate makes.
+    long = bar_shape(300, 20, 10)
+    turn = plate_turn(long.points, (0, 0, 1))
+    assert not np.allclose(turn, np.eye(3)) and np.allclose(turn @ (0, 0, 1), (0, 0, 1))
+    placed = placed_on_plate(long.points, (0, 0, 1))
+    assert np.allclose(placed - placed[0], (long.points - long.points[0]) @ turn.T)
 
 
 def test_a_long_part_lies_corner_to_corner(tmp_path):

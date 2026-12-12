@@ -5,7 +5,10 @@ where the layers meet.
 Moving around works as in Fusion (navigation.py): middle-drag pans, Shift+middle-drag
 orbits upright around the point grabbed, Ctrl+Shift+middle-drag and the scroll wheel zoom
 toward the cursor, and a middle double-click fits the part. The ViewCube in the top-right
-corner (viewcube.py) turns to a view when clicked and orbits when dragged."""
+corner (viewcube.py) turns to a view when clicked and orbits when dragged.
+
+What's up, front and right (the view's axes) are the model's own, or on the Print tab the
+printer's: the plate stays level on the screen and the part is turned onto it (set_axes)."""
 
 from __future__ import annotations
 
@@ -99,6 +102,7 @@ class PartView(QWidget):
     hoverChanged = Signal(int)       # feature index, -1 when nothing is under the mouse
     valueHovered = Signal(float)     # stress map value under the mouse; NaN where it isn't checked
     designHovered = Signal(float)    # the same on an optimized shape; -1 when the mouse is off it
+    cameraMoved = Signal()           # the camera moved, whatever moved it (see camera())
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -120,7 +124,9 @@ class PartView(QWidget):
         self.part: Part | None = None
         self.selected: list[int] = []
         self.hover = -1
-        self.up_axis = "+Z"
+        self.axes = np.eye(3)         # which way is up, front and right: see set_axes
+        self.legend = True            # the colors' legend at the side, with results or a colored shape
+        self._bed_up = None           # the print direction the bed is shown for, see set_bed
         self._surface = None          # the dataset VTK draws, so colors can be changed in place
         self._part_actor = None
         self._feature_of_cell = None  # feature index of every triangle
@@ -299,7 +305,7 @@ class PartView(QWidget):
 
         self.showing_results = True
         self._map_actor.SetVisibility(True)
-        self.plotter.scalar_bars[USE_TITLE].SetVisibility(True)
+        self.plotter.scalar_bars[USE_TITLE].SetVisibility(self.legend)
         self._part_actor.SetVisibility(False)
         self._picker.InitializePickList()
         self._picker.AddPickList(self._map_actor)
@@ -353,7 +359,7 @@ class PartView(QWidget):
             self.plotter.add_mesh(self._part_surface(), color=GHOST_COLOR, opacity=0.13, smooth_shading=True,
                                   lighting=True, pickable=False, name="ghost", reset_camera=False, render=False)
         self.plotter.renderer.actors["ghost"].SetVisibility(ghost)
-        self.plotter.scalar_bars[USE_TITLE].SetVisibility(colored)
+        self.plotter.scalar_bars[USE_TITLE].SetVisibility(colored and self.legend)
         self._part_actor.SetVisibility(False)
         self._set_actor_visible("edges", False)
         self._picker.InitializePickList()
@@ -424,24 +430,42 @@ class PartView(QWidget):
                                   name=name, reset_camera=False, render=False)
 
     def set_bed(self, up) -> None:
-        """Show the print bed under the part when printed with `up` pointing up (None hides it)."""
-        self.plotter.remove_actor(["bed", "bed-edge"], render=False)
-        if up is not None and self.part is not None:
-            up = np.asarray(up, dtype=float) / np.linalg.norm(up)
-            size = float(np.linalg.norm(self.part.size))
-            center = (self.part.bbox_min + self.part.bbox_max) / 2
-            lowest = float((self.part.mesh.points @ up).min())
-            center = center - (center @ up - lowest + 0.003 * size) * up
-            plate = pv.Plane(center=center, direction=up, i_size=1.15 * size, j_size=1.15 * size)
-            # Seen from below, the bed would be in front of the part and wash out its colors,
-            # so only its top side is drawn.
-            self.plotter.add_mesh(plate, color=BED_COLOR, opacity=0.3, lighting=False, pickable=False,
-                                  culling="back", name="bed", reset_camera=False, render=False)
-            self.plotter.add_mesh(plate.extract_feature_edges(boundary_edges=True, feature_edges=False,
-                                                              manifold_edges=False, non_manifold_edges=False),
-                                  color=BED_COLOR, line_width=1.5, lighting=False, pickable=False,
-                                  name="bed-edge", reset_camera=False, render=False)
+        """Show the print bed under the part when printed with `up` pointing up (None hides it).
+        While the view turns to new axes, the bed turns with it (see _animate)."""
+        self._bed_up = None if up is None or self.part is None else np.asarray(up, dtype=float) / np.linalg.norm(up)
+        if self._bed_up is not None and self._animation is not None and self._animation[3] is not None:
+            return  # the turn draws it, see _animate
+        self._draw_bed(self._bed_up)
         self.plotter.render()
+
+    def _draw_bed(self, up, axes=None) -> None:
+        """The bed under the part for printing with `up` (a unit vector) pointing up, or none.
+        Its edges run along the view's axes when those are the printer's (or along `axes`,
+        while the view turns), as a real plate's do, so it doesn't twist as it turns."""
+        self.plotter.remove_actor(["bed", "bed-edge"], render=False)
+        if up is None or self.part is None:
+            return
+        size = float(np.linalg.norm(self.part.size))
+        center = (self.part.bbox_min + self.part.bbox_max) / 2
+        lowest = float((self.part.mesh.points @ up).min())
+        center = center - (center @ up - lowest + 0.003 * size) * up
+        turn = self.axes if axes is None else axes
+        right = turn @ nav.RIGHT
+        if not np.allclose(turn @ nav.TOP, up, atol=1e-6):  # not the printer's axes: any way round
+            right = np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))])
+            right /= np.linalg.norm(right)
+        back = np.cross(up, right)
+        half = 0.575 * size
+        corners = center + half * np.array([-right - back, right - back, right + back, -right + back])
+        plate = pv.PolyData(corners, faces=[4, 0, 1, 2, 3])  # facing up
+        # Seen from below, the bed would be in front of the part and wash out its colors, so
+        # only its top side is drawn.
+        self.plotter.add_mesh(plate, color=BED_COLOR, opacity=0.3, lighting=False, pickable=False,
+                              culling="back", name="bed", reset_camera=False, render=False)
+        self.plotter.add_mesh(plate.extract_feature_edges(boundary_edges=True, feature_edges=False,
+                                                          manifold_edges=False, non_manifold_edges=False),
+                              color=BED_COLOR, line_width=1.5, lighting=False, pickable=False,
+                              name="bed-edge", reset_camera=False, render=False)
 
     def set_spots(self, spots: SolidSpots | None, areas: list[InfillArea] = ()) -> None:
         """Show solid spots and your own infill areas through the part, like an x-ray (None and
@@ -547,14 +571,27 @@ class PartView(QWidget):
             self._symbol_names.append(name)
         self.plotter.render()
 
-    def set_up_axis(self, up_axis: str) -> None:
-        if up_axis != self.up_axis:
-            self.up_axis = up_axis
-            self.cube.set_up_axis(up_axis)
-            if self.part is not None:
-                self.view_iso()
-            else:
-                self.plotter.render()
+    def set_axes(self, axes, animate: bool = True) -> None:
+        """Which way is up, front and right in the view (see navigation.frame): the model's up
+        axis ("+Z" or "+Y"), or a turn, like the part's on the printer (output.plate_turn).
+        Orbiting, the ViewCube and the View menu go by them. The camera is carried over to
+        them, so what was level on the screen stays level and the part seems to turn instead:
+        it tips onto the plate, which stays put while it turns (see _animate)."""
+        turn = nav.frame(axes)
+        if np.allclose(turn, self.axes, atol=1e-9):
+            return
+        start, self.axes = self.axes, turn
+        self.cube.set_axes(turn)
+        if self.part is None:
+            self.plotter.render()
+            return
+        going = self._animation[1] if self._animation is not None else self._camera()  # where it was heading
+        target = nav.carried(going, start, turn, self._center())
+        if animate:
+            self._animate_to(target, axes=(start, turn))
+        else:
+            self._stop_animation()
+            self._apply_camera(target)
 
     # ------------------------------------------------------------ selection
 
@@ -722,7 +759,7 @@ class PartView(QWidget):
                 self.cube.set_hover(None)
             if self._cube_dragged:
                 lx, ly = self._cube_last
-                self._apply_camera(nav.orbit(self._camera(), self._center(), self.up_axis,
+                self._apply_camera(nav.orbit(self._camera(), self._center(), self.axes,
                                              (x - lx) / ratio, (y - ly) / ratio))
             self._cube_last = (x, y)
             return
@@ -733,7 +770,7 @@ class PartView(QWidget):
             drag["last"] = (x, y)
             cam = self._camera()
             if drag["mode"] == "orbit":
-                cam = nav.orbit(cam, drag["pivot"], self.up_axis, (x - lx) / ratio, (y - ly) / ratio)
+                cam = nav.orbit(cam, drag["pivot"], self.axes, (x - lx) / ratio, (y - ly) / ratio)
             elif drag["mode"] == "zoom":
                 cam = self._zoomed(cam, drag["anchor"], 2.0 ** (-(y - ly) / ratio / nav.ZOOM_DRAG_PX))
             else:  # pan: the point grabbed stays under the mouse
@@ -801,7 +838,7 @@ class PartView(QWidget):
         if hit.kind == "home":
             self.view_iso()
         elif hit.kind == "region":
-            self._turn_to(*nav.region_view(hit.region, self.up_axis))
+            self._turn_to(*nav.region_view(hit.region, self.axes))
         elif hit.kind == "step":
             self._turn_to(*nav.step(cam, hit.name))
         elif hit.kind == "roll":
@@ -824,6 +861,19 @@ class PartView(QWidget):
 
     # ------------------------------------------------------------ camera
 
+    def camera(self) -> nav.Camera:
+        """Where the camera is and which way it looks."""
+        return self._camera()
+
+    def set_camera(self, cam: nav.Camera) -> None:
+        """Put the camera there at once (stopping any turn under way)."""
+        self._stop_animation()
+        self._apply_camera(cam)
+
+    def center(self) -> np.ndarray:
+        """The middle of the part, which orbiting and the ViewCube turn around."""
+        return self._center()
+
     def _camera(self) -> nav.Camera:
         c = self.plotter.renderer.GetActiveCamera()
         return nav.camera(c.GetPosition(), c.GetFocalPoint(), c.GetViewUp(), c.GetParallelScale())
@@ -838,6 +888,7 @@ class PartView(QWidget):
         self.plotter.renderer.ResetCameraClippingRange()
         if render:
             self.plotter.render()
+        self.cameraMoved.emit()
 
     def _orthographic(self) -> bool:
         return bool(self.plotter.renderer.GetActiveCamera().GetParallelProjection())
@@ -902,30 +953,47 @@ class PartView(QWidget):
     def _turn_to(self, direction, up) -> None:
         self._animate_to(self._fitted(direction, up))
 
-    def _animate_to(self, target: nav.Camera) -> None:
-        """Turn to `target` smoothly, as the ViewCube does in Fusion."""
+    def _animate_to(self, target: nav.Camera, axes=None) -> None:
+        """Turn to `target` smoothly, as the ViewCube does in Fusion. `axes` (from, to) when
+        it's a turn to new axes (see set_axes): the bed turns along, so it stays put."""
         self._stop_animation()
         if not self.isVisible():
-            self._apply_camera(target)
+            self._apply_camera(target, render=False)
+            if axes is not None:
+                self._draw_bed(self._bed_up)
+            self.plotter.render()
             return
-        self._animation = (self._camera(), target, time.monotonic())
+        self._animation = (self._camera(), target, time.monotonic(), axes)
         self._animation_timer.start()
 
     def _animate(self) -> None:
         if self._animation is None:
             self._animation_timer.stop()
             return
-        start, target, began = self._animation
+        start, target, began, axes = self._animation
         t = (time.monotonic() - began) * 1000.0 / ANIMATION_MS
         if t >= 1.0:
-            self._stop_animation()
-            self._apply_camera(target)
-        else:
-            self._apply_camera(nav.blend(start, target, nav.ease(t)))
+            self._stop_animation()  # ends where it was going
+            if axes is None:
+                self._apply_camera(target)
+            return
+        share = nav.ease(t)
+        if axes is not None and self._bed_up is not None:
+            # The bed turns as the camera does (blend and blend_axes turn alike), so it stays
+            # put on the screen while the part tips onto it.
+            between = nav.blend_axes(*axes, share)
+            self._draw_bed(between @ nav.TOP, between)
+        self._apply_camera(nav.blend(start, target, share))
 
     def _stop_animation(self) -> None:
-        self._animation = None
+        """Stop turning. A turn to new axes is finished at once instead: the view has to end
+        up level with them (and the bed under the part)."""
+        animation, self._animation = self._animation, None
         self._animation_timer.stop()
+        if animation is not None and animation[3] is not None:
+            self._apply_camera(animation[1], render=False)
+            self._draw_bed(self._bed_up)
+            self.plotter.render()
 
     def fit(self):
         """Fit everything shown in the window, looking from the same side."""
@@ -933,7 +1001,7 @@ class PartView(QWidget):
         self._animate_to(self._fitted(-cam.direction, cam.up))
 
     def _set_view(self, name: str, animate: bool = True):
-        target = self._fitted(*nav.standard_view(name, self.up_axis))
+        target = self._fitted(*nav.standard_view(name, self.axes))
         if animate:
             self._animate_to(target)
         else:
@@ -942,6 +1010,15 @@ class PartView(QWidget):
 
     def view_iso(self):
         self._set_view("iso")
+
+    def home(self) -> None:
+        """Go straight to the iso view, without turning, as when a part is shown."""
+        self._set_view("iso", animate=False)
+
+    def look_like(self, cam: nav.Camera) -> None:
+        """Look from where `cam` looks, fitting everything shown in this view, at once."""
+        self._stop_animation()
+        self._apply_camera(self._fitted(-cam.direction, cam.up))
 
     def view_top(self):
         self._set_view("top")

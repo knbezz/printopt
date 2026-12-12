@@ -11,6 +11,9 @@ up on the screen (`up`), all in the model's millimeters.
 - The ViewCube's 26 spots (6 faces, 12 edges, 8 corners) each look at the part from one
   direction. Its labels follow the model's up axis ("Z is up" or "Y is up"), with the front
   at -Y (Z up) or +Z (Y up), as in Fusion.
+- What's up, front and right (the view's axes, see frame) can also be any turn: with the
+  part on the printer, up is the printer's and TOP looks down at the plate. The view turns
+  with its axes (carried), so what was level on the screen stays level.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
 # The model as Fusion shows it with Z up: right is +X, front is -Y, top is +Z. These are the
-# "canonical" directions; frame() turns them into the model's for its up axis.
+# "canonical" directions; frame() turns them into the view's.
 RIGHT, FRONT, TOP = np.array([1.0, 0.0, 0.0]), np.array([0.0, -1.0, 0.0]), np.array([0.0, 0.0, 1.0])
 FACE_NAMES = {(0, 0, 1): "TOP", (0, 0, -1): "BOTTOM", (0, -1, 0): "FRONT", (0, 1, 0): "BACK",
               (1, 0, 0): "RIGHT", (-1, 0, 0): "LEFT"}
@@ -41,24 +44,28 @@ def _unit(v) -> np.ndarray:
     return v / n if n > 0 else v
 
 
-def frame(up_axis: str) -> np.ndarray:
-    """The turn (3 x 3) from canonical directions (Z up, front -Y) to the model's for its up
-    axis: "+Z" changes nothing; "+Y" puts the top at +Y and the front at +Z."""
-    if up_axis == "+Y":
-        return np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
-    return np.eye(3)
+def frame(axes) -> np.ndarray:
+    """The turn (3 x 3) from canonical directions (Z up, front -Y) to the view's. `axes` is
+    the model's up axis, "+Z" (no turn) or "+Y" (the top at +Y and the front at +Z), or a
+    turn given as it is: the part's on the printer, say, whose top is the printer's up and
+    front the printer's front (see output.plate_turn)."""
+    if isinstance(axes, str):
+        if axes == "+Y":
+            return np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+        return np.eye(3)
+    return np.asarray(axes, dtype=float)
 
 
-def world_up(up_axis: str) -> np.ndarray:
-    return frame(up_axis) @ TOP
+def world_up(axes) -> np.ndarray:
+    return frame(axes) @ TOP
 
 
-def view_up(direction, up_axis: str) -> np.ndarray:
+def view_up(direction, axes) -> np.ndarray:
     """The screen's up for looking at the part from `direction` (from the part toward the
-    camera): the model's up axis, leveled. Straight down the top is seen with the back at
-    the top of the screen, and from below with the front there, as in Fusion."""
+    camera): the axes' up, leveled. Straight down the top is seen with the back at the top
+    of the screen, and from below with the front there, as in Fusion."""
     d = _unit(direction)
-    turn = frame(up_axis)
+    turn = frame(axes)
     up = turn @ TOP
     along = float(d @ up)
     if abs(along) > 1.0 - LEVEL_EPS:
@@ -67,10 +74,10 @@ def view_up(direction, up_axis: str) -> np.ndarray:
     return _unit(up - along * d)
 
 
-def standard_view(name: str, up_axis: str) -> tuple[np.ndarray, np.ndarray]:
+def standard_view(name: str, axes) -> tuple[np.ndarray, np.ndarray]:
     """(direction from the part toward the camera, the screen's up) for one of STANDARD."""
-    direction = _unit(frame(up_axis) @ np.asarray(STANDARD[name], dtype=float))
-    return direction, view_up(direction, up_axis)
+    direction = _unit(frame(axes) @ np.asarray(STANDARD[name], dtype=float))
+    return direction, view_up(direction, axes)
 
 
 @dataclass(frozen=True)
@@ -103,13 +110,13 @@ def camera(position, focal, up, parallel_scale: float = 1.0) -> Camera:
                   _unit(up), float(parallel_scale))
 
 
-def orbit(cam: Camera, pivot, up_axis: str, dx: float, dy: float, degrees_per_px=ORBIT_DEG_PER_PX) -> Camera:
+def orbit(cam: Camera, pivot, axes, dx: float, dy: float, degrees_per_px=ORBIT_DEG_PER_PX) -> Camera:
     """Orbit upright around `pivot` for a drag of (dx, dy) pixels (y up the screen), as if
     turning the part by hand: dragging right turns it to the right, dragging up tips its
-    front up. Turning goes around the model's up axis; tilting stops at straight down and
-    straight up; the horizon is kept level, so the screen's up is always the model's."""
+    front up. Turning goes around the axes' up; tilting stops at straight down and straight
+    up; the horizon is kept level, so the screen's up is always the axes' up."""
     pivot = np.asarray(pivot, dtype=float)
-    up_world = world_up(up_axis)
+    up_world = world_up(axes)
     yaw = np.radians(-dx * degrees_per_px)
     turn = Rotation.from_rotvec(up_world * yaw)
     position = pivot + turn.apply(cam.position - pivot)
@@ -182,9 +189,9 @@ def _snap(v) -> np.ndarray:
     return v
 
 
-def facing(cam: Camera, up_axis: str, tolerance_deg: float = 0.5) -> tuple[int, int, int] | None:
+def facing(cam: Camera, axes, tolerance_deg: float = 0.5) -> tuple[int, int, int] | None:
     """The canonical face looked at straight on (like (0, -1, 0) for the front), if any."""
-    back = np.linalg.inv(frame(up_axis)) @ -cam.direction
+    back = np.linalg.inv(frame(axes)) @ -cam.direction
     i = int(np.argmax(np.abs(back)))
     if abs(back[i]) < np.cos(np.radians(tolerance_deg)):
         return None
@@ -200,10 +207,27 @@ def regions() -> list[tuple[int, int, int]]:
     return sorted(spots, key=lambda v: (sum(map(abs, v)), [-c for c in v]))
 
 
-def region_view(region, up_axis: str) -> tuple[np.ndarray, np.ndarray]:
+def region_view(region, axes) -> tuple[np.ndarray, np.ndarray]:
     """(direction from the part toward the camera, the screen's up) for a ViewCube spot."""
-    direction = _unit(frame(up_axis) @ np.asarray(region, dtype=float))
-    return direction, view_up(direction, up_axis)
+    direction = _unit(frame(axes) @ np.asarray(region, dtype=float))
+    return direction, view_up(direction, axes)
+
+
+def carried(cam: Camera, start, end, center) -> Camera:
+    """The camera that sees axes `end` as `cam` sees axes `start`, turned around `center`:
+    what was level on the screen stays level, so the part seems to turn instead (onto the
+    plate, when the axes become the printer's)."""
+    change = frame(end) @ frame(start).T
+    center = np.asarray(center, dtype=float)
+    return Camera(center + change @ (cam.position - center), center + change @ (cam.focal - center),
+                  _unit(change @ cam.up), cam.parallel_scale)
+
+
+def blend_axes(start, end, t: float) -> np.ndarray:
+    """The axes (a turn, see frame) a share `t` (0 to 1) of the way from `start` to `end`,
+    turning evenly, as blend() turns a camera carried from one to the other."""
+    turns = Rotation.from_matrix(np.stack([frame(start), frame(end)]))
+    return Slerp([0.0, 1.0], turns)(float(np.clip(t, 0.0, 1.0))).as_matrix()
 
 
 def blend(start: Camera, end: Camera, t: float) -> Camera:

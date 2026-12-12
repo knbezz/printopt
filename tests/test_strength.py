@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from printopt.materials import PLA_BASIC
-from printopt.strength import ALONG, APART, SLIDING, failure_index, failure_indexes, failure_measures
+from printopt.strength import ALONG, APART, SLIDING, failure_index, failure_indexes, failure_measures, index_bounds
 
 M = PLA_BASIC
 
@@ -74,6 +74,18 @@ def test_the_optimizer_sees_the_same_checks_with_the_right_slopes(up):
         a2, l2, _, _ = failure_measures(nudged, up, M)
         assert (a2 - along) / step == pytest.approx(d_along[:, k], abs=1e-4)
         assert (l2 - layers) / step == pytest.approx(d_layers[:, k], abs=1e-4)
+
+
+def test_what_the_index_cant_go_under_or_over_whatever_the_print_direction():
+    rng = np.random.default_rng(11)
+    s = rng.normal(0.0, 10.0, (60, 6))
+    s[0] = [20.0, 0, 0, 0, 0, 0]  # plain pulling: some direction reaches the ceiling, pulled and sheared at 45°
+    index = failure_indexes(s, rng.normal(size=(400, 3)), M)
+    floor, ceiling = index_bounds(s, M)
+    assert (index >= floor[:, None] * (1 - 1e-12)).all() and (index <= ceiling[:, None] * (1 + 1e-12)).all()
+    assert floor[0] == pytest.approx(20.0 / M.strength_along)
+    assert ceiling[0] == pytest.approx(np.hypot(20.0 / M.strength_apart, 10.0 / M.strength_sliding))
+    assert index[0].max() > 0.8 * ceiling[0]
 
 
 def test_many_print_directions_at_once_match_one_at_a_time():

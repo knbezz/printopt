@@ -12,8 +12,9 @@ from printopt import samples
 from printopt.analysis import Stopped, check, run_analysis
 from printopt.geometry import part_from_shape
 from printopt.orientation import (
-    APART, BALANCED, SAME, SHOWN, SMOOTH_OUT, TIE, TOO_BIG, PrintDirection, _ranked, candidate_directions,
-    describe_direction, find_directions, printing_measures, search_signature,
+    APART, SAME, SHOWN, SMOOTH_OUT, TIE, TOO_BIG, WORTH_CHOOSING, DirectionSearch, PrintDirection, _fine_tuned,
+    _ranked, candidate_directions, describe_direction, find_directions, printing_measures, search_signature,
+    stands_on_a_face,
 )
 from printopt.project import Load, LoadCase, Setup, Support, Zone
 
@@ -193,7 +194,7 @@ def names(directions):
     return [d.case for d in directions]
 
 
-def test_among_the_strongest_the_easiest_to_print_comes_first(block):
+def test_the_strongest_on_a_face_then_others_about_as_strong_that_print_more_easily(block):
     ranked = _ranked([
         direction("lots of supports", [0, 0, 1], 1.0, supports=500.0),
         direction("tall", [1, 0, 0], 0.95, height=40.0, base=900.0),
@@ -202,19 +203,29 @@ def test_among_the_strongest_the_easiest_to_print_comes_first(block):
         direction("weak", [0, 0, -1], 0.5),
         direction("left out", leaning(10), 1.2, ruled_out=SMOOTH_OUT),
     ], block, standing=100.0)
-    assert names(ranked) == ["low", "tall", "lots of supports", "weak"]
+    assert names(ranked) == ["lots of supports", "low", "tall", "weak"]
 
 
-def test_balanced_on_an_edge_only_if_clearly_stronger(block):
-    """It needs a brim and supports to stay up, so it has to hold BALANCED times as much."""
+def test_the_strongest_of_all_comes_next_and_is_yours_to_pick(block):
+    """Balanced on an edge it needs a brim and supports to stay up: whether being stronger is
+    worth that is up to you, when it's enough stronger to tell."""
     side = direction("on its side", [0, 1, 0], 1.0)
 
     def edge(ratio):
         return direction("on an edge", [1, 1, 1], ratio, height=15.0, base=0.0)
 
-    assert names(_ranked([side, edge(0.99 * BALANCED)], block, standing=100.0)) == ["on its side"]
-    assert names(_ranked([side, edge(1.01 * BALANCED)], block, standing=100.0)) == ["on an edge", "on its side"]
-    assert names(_ranked([edge(1.0)], block, standing=100.0)) == ["on an edge"]  # nothing stands on a face
+    for ratio, listed, choice in ((1.0005, ["on its side"], False),  # as strong
+                                  (1.01, ["on its side", "on an edge"], False),  # too close to call
+                                  (1.0 + 1.5 * WORTH_CHOOSING, ["on its side", "on an edge"], True)):
+        directions = [side, edge(ratio)]
+        search = DirectionSearch(_ranked(directions, block, standing=100.0), directions, "", standing=100.0)
+        assert names(search.suggestions) == listed
+        assert search.on_face is side and (search.overall is not None) == (len(listed) == 2)
+        assert search.choice == ((side, search.overall) if choice else None)
+
+    alone = [edge(1.0)]  # nothing stands on a face
+    search = DirectionSearch(_ranked(alone, block, standing=100.0), alone, "", standing=100.0)
+    assert names(search.suggestions) == ["on an edge"] and search.on_face is None and search.choice is None
 
 
 def test_suggestions_are_apart(block):
@@ -235,6 +246,57 @@ def test_no_twins_and_nothing_worse_on_every_count(block):
 
 def test_nothing_to_suggest_when_every_direction_is_left_out(block):
     assert _ranked([direction("too big", [0, 0, 1], 1.0, ruled_out=TOO_BIG)], block, standing=100.0) == []
+
+
+def test_standing_on_a_face_or_balancing(block):
+    assert stands_on_a_face(block, [0, 0, 1]) and stands_on_a_face(block, [-1, 0, 0])
+    assert not stands_on_a_face(block, leaning(20)) and not stands_on_a_face(block, [1, 1, 1])
+
+
+# ------------------------------------------------------------------ fine-tuning
+
+def strongest_toward(target):
+    """A made-up strength: one load case, strongest printed with `target` up."""
+    def strength(ups):
+        ratio = 2.0 + np.asarray(ups) @ target
+        return ratio[:, None], ratio
+    return strength
+
+
+def angle(a, b):
+    return np.degrees(np.arccos(np.clip(np.dot(a, b), -1.0, 1.0)))
+
+
+def test_fine_tuning_finds_a_tilted_direction_as_it_is(block):
+    target = leaning(23.4, (0.0, 1.0, 0.0))
+    ups = candidate_directions(block)
+    strength = strongest_toward(target)
+    _holds, ratios = strength(ups)
+    assert min(angle(up, target) for up in ups) > 1.0  # none of those tried is it
+    tuned, holds = _fine_tuned(ups, ratios, strength, lambda up: True)
+    best = tuned[np.argmax(holds[:, 0])]
+    assert angle(best, target) < 0.3
+    assert holds[:, 0] == pytest.approx(strength(tuned)[1])
+
+
+def test_fine_tuning_stays_where_its_allowed(block):
+    target = leaning(23.4, (0.0, 1.0, 0.0))
+
+    def allowed(up):  # not within 10° of the strongest
+        return angle(up, target) > 10.0
+
+    ups = np.array([up for up in candidate_directions(block) if allowed(up)])
+    strength = strongest_toward(target)
+    tuned, holds = _fine_tuned(ups, strength(ups)[1], strength, allowed)
+    assert all(allowed(up) for up in tuned)
+    assert 10.0 < angle(tuned[np.argmax(holds[:, 0])], target) < 10.6  # as close as it may get
+
+
+def test_fine_tuning_leaves_the_top_alone(block):
+    up = np.array([0.0, 0.0, 1.0])
+    strength = strongest_toward(up)
+    tuned, holds = _fine_tuned(up[None], strength(up[None])[1], strength, lambda u: True)
+    assert len(tuned) == 0 and len(holds) == 0  # already the strongest around: nothing new
 
 
 # ------------------------------------------------------------------ words
@@ -258,7 +320,9 @@ def test_the_bracket(bracket, setup, result, search):
     assert 1 <= len(search.suggestions) <= SHOWN
     assert all(not d.ruled_out for d in search.suggestions)
     assert search.suggestions[0].ratio >= TIE * max(d.ratio for d in allowed)
-    assert all(search.stands(d) for d in search.suggestions)
+    assert search.suggestions[0] is search.on_face
+    assert all(search.stands(d) for d in search.suggestions if d is not search.overall)
+    assert len(search.directions) >= len(candidate_directions(bracket))  # the fine-tuned ones besides
     for a, b in itertools.combinations(search.suggestions, 2):
         assert np.dot(a.up, b.up) < np.cos(np.radians(APART))
     for d in search.suggestions:  # the same numbers as the full check

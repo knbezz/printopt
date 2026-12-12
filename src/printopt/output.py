@@ -455,17 +455,23 @@ def placed_on_plate(points: np.ndarray, up) -> np.ndarray:
     return _placement(points, up)[0]
 
 
+def plate_turn(points: np.ndarray, up) -> np.ndarray:
+    """The turn (3 x 3) that sits points on the plate for the print direction `up`: `up` to
+    +Z, then about the vertical if that's what it takes to fit (see plate_spin). The 3D view
+    shows the part turned this way on the Print tab, as it comes out in the 3MF."""
+    turn = print_rotation(up)
+    spin = plate_spin(np.asarray(points, dtype=float) @ turn.T)
+    if spin:
+        c, s = np.cos(spin), np.sin(spin)
+        turn = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ turn
+    return turn
+
+
 def _placement(points: np.ndarray, up) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The points placed on the plate (see placed_on_plate), and the turn (3 x 3) and shift
     that did it, for placing other things with them: points @ turn.T + shift."""
-    turn = print_rotation(up)
+    turn = plate_turn(points, up)
     turned = np.asarray(points, dtype=float) @ turn.T
-    spin = plate_spin(turned)
-    if spin:
-        c, s = np.cos(spin), np.sin(spin)
-        about_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-        turned = turned @ about_z.T
-        turn = about_z @ turn
     lo, hi = turned.min(axis=0), turned.max(axis=0)
     shift = -np.array([(lo[0] + hi[0]) / 2 - PLATE / 2, (lo[1] + hi[1]) / 2 - PLATE / 2, lo[2]])
     return turned + shift, turn, shift

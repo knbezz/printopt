@@ -3,17 +3,19 @@
 Prints are weakest across the layers, so the print direction changes how strong a part is.
 Once an analysis has the stresses, checking another direction is quick (see
 analysis.holds_in_directions), so the search checks many: every flat face lying on the
-bed, the six sides, and about 200 directions spread evenly around.
+bed, the six sides, and about 200 directions spread evenly around. Then it fine-tunes the
+strongest few, a quarter of a degree at the finest (see _fine_tuned), so a tilted direction
+is found as it is, not just the nearest of the 200.
 
 Directions are left out where a smooth face would overhang (lean past the setup's overhang
-limit), or where the part doesn't fit the printer even turned on the plate. Balanced on an
-edge or a corner, the part needs a brim and supports to stay up, so that's only suggested
-when it's clearly stronger than any way it stands on a face (see BALANCED). The rest are
-ranked by strength. Those within TIE of the strongest count as just as strong, and among
-them the least surface needing supports wins, then the lowest, then the most flat on the
-bed (see _ranked). Short bridges, like the top of a hole lying sideways, don't need
-supports (see _bridged). The suggestions differ by at least APART degrees, so they aren't
-five takes on the same one.
+limit), or where the part doesn't fit the printer even turned on the plate. Of the rest, two
+come first: the strongest standing on a face, and the strongest of all, when that's stronger
+still. That one balances on an edge or a corner, so it needs a brim and supports to stay
+up, and whether that's worth it is yours to choose (see DirectionSearch.choice). After them
+come others about as strong that print more easily: within TIE of the strongest, the least
+surface needing supports, then the lowest, then the most flat on the bed (see _ranked).
+Short bridges, like the top of a hole lying sideways, don't need supports (see _bridged).
+The suggestions differ by at least APART degrees, so they aren't five takes on the same one.
 
 The search assumes the part is printed solid: one analysis covers every direction only
 then, since walls and infill follow the layers. Walls and infill get compared afterwards, in
@@ -25,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, replace
+from functools import cached_property
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
@@ -39,13 +42,24 @@ from .project import AXES, LoadCase, Setup
 from .voxels import inside_grid, voxel_size_for
 
 __all__ = ["DirectionSearch", "PrintDirection", "candidate_directions", "describe_direction",
-           "find_directions", "printing_measures", "search_signature"]
+           "find_directions", "printing_measures", "search_signature", "stands_on_a_face"]
 
 SPREAD = 200      # directions spread evenly around, besides the flat faces and the six sides
 SAME = 5.0        # degrees: directions closer than this count as one
 APART = 20.0      # degrees: suggestions differ by at least this much
 SHOWN = 5         # how many suggestions
 TIE = 0.9         # holding this share of the strongest one's load or more counts as just as strong
+SAME_STRENGTH = 1e-3  # strengths closer than this (a share) are the same: a symmetric part's mirror twins
+# The strongest of all is offered side by side with the strongest standing on a face (see
+# DirectionSearch.choice) when it holds at least this much more; with less, the numbers can't
+# tell them apart, so it's only listed.
+WORTH_CHOOSING = 0.02
+# Fine-tuning (see _fine_tuned): this many of the strongest directions, each moved to the
+# strongest of eight around it, this many degrees away and then finer, at most TUNE_MOVES
+# times at each step.
+TUNE_SEEDS = 3
+TUNE_STEPS = (8.0, 4.0, 2.0, 1.0, 0.5, 0.25)
+TUNE_MOVES = 6
 # Among those, what counts as the same: supports within 1 cm² or 2% of the part's surface
 # (whichever is more), and heights within 25% (plus 1 mm).
 SUPPORT_SLACK = (100.0, 0.02)
@@ -56,9 +70,6 @@ STANDING = (100.0, 0.25)
 SMOOTH_SLACK = 0.01  # a smooth face may overhang over this share of its area (the rims of curved faces)
 ON_BED = 0.05     # mm: surface this close to the lowest point is on the bed
 FACING_DOWN = 0.999  # surface facing down within about 2.5° of straight down can lie flat on the bed
-# Balanced on an edge or a corner, a direction is only suggested if it holds this many times
-# what the best one standing on a face holds: it needs a brim and supports to stay up.
-BALANCED = 1.25
 # The walls around overhangs (see _bridged) are looked for on a grid of voxels: about this
 # many at most, and no smaller than this (mm). Points about two voxels apart are tested.
 WALL_GRID = (2_000_000, 0.3)
@@ -102,6 +113,32 @@ class DirectionSearch:
         """Whether the part stands on a face that way, rather than on an edge or a corner."""
         return _stands(d, self.standing)
 
+    @cached_property
+    def _two(self) -> tuple[PrintDirection | None, PrintDirection | None]:
+        return _picks(self.directions, self.standing)
+
+    @property
+    def on_face(self) -> PrintDirection | None:
+        """The strongest direction standing on a face (None if none does)."""
+        return self._two[0]
+
+    @property
+    def overall(self) -> PrintDirection | None:
+        """The strongest direction of all, when that's stronger than any standing on a face:
+        it balances on an edge or a corner, so it needs a brim and supports to stay up. None
+        when standing on a face is as strong as it gets."""
+        return self._two[1]
+
+    @property
+    def choice(self) -> tuple[PrintDirection, PrintDirection] | None:
+        """The two to pick from side by side: the strongest standing on a face, and the
+        strongest of all, when that holds at least WORTH_CHOOSING more. Otherwise None: the
+        first suggestion is the way to print."""
+        on_face, overall = self._two
+        if on_face is None or overall is None or not math.isfinite(on_face.ratio):
+            return None
+        return (on_face, overall) if overall.ratio >= on_face.ratio * (1.0 + WORTH_CHOOSING) else None
+
 
 def _stands(d: PrintDirection, standing: float) -> bool:
     """Whether the part stands on a face, with at least `standing` mm² flat on the bed."""
@@ -121,19 +158,36 @@ def search_signature(setup: Setup) -> str:
 
 def find_directions(part: Part, setup: Setup, result: AnalysisResult, material: Material = PLA_BASIC,
                     progress=None, should_stop=None) -> DirectionSearch:
-    """Check every candidate direction against an analysis of the part (made for this setup)
-    and pick the best few. `progress(text, fraction)` reports how far it is; `should_stop()`
-    returning True stops it with Stopped."""
+    """Check every candidate direction against an analysis of the part (made for this setup),
+    fine-tune the strongest, and pick the best few. `progress(text, fraction)` reports how
+    far it is; `should_stop()` returning True stops it with Stopped."""
     report = progress or (lambda text, fraction: None)
     stop = should_stop or (lambda: False)
+    cases = [setup.cases[i] if i < len(setup.cases) else LoadCase(c.name) for i, c in enumerate(result.cases)]
+    required = np.array([setup.case_safety_factor(c) for c in cases])
+
+    def strength(ups, progress=None):
+        """How many times their loads the cases hold printing each way (k, cases), and how
+        many times what it needs the weakest holds (k,)."""
+        holds = holds_in_directions(result, ups, material, stop, progress)
+        if not len(required):
+            return holds, np.full(len(holds), np.inf)
+        return holds, (holds / required).min(axis=1)
+
     ups = candidate_directions(part)
     text = f"Checking {len(ups)} print directions"
     report(text, 0.0)
-    holds = holds_in_directions(result, ups, material, stop, lambda f: report(text, 0.8 * f))
-    cases = [setup.cases[i] if i < len(setup.cases) else LoadCase(c.name) for i, c in enumerate(result.cases)]
-    required = np.array([setup.case_safety_factor(c) for c in cases])
+    holds, ratios = strength(ups, lambda f: report(text, 0.3 * f))
+    surface = _Surface(part, setup)
+    allowed = np.array([surface.allowed(up) for up in ups], dtype=bool)
+    report("Fine-tuning the strongest", 0.3)
+    tuned, tuned_holds = _fine_tuned(ups[allowed], ratios[allowed], strength, surface.allowed, stop,
+                                     lambda f: report("Fine-tuning the strongest", 0.3 + 0.3 * f))
+    if len(tuned):
+        ups, holds = np.vstack([ups, tuned]), np.vstack([holds, tuned_holds])
+    text = f"Checking supports for {len(ups)} print directions"
     measures = printing_measures(part, setup, ups, stop, material.max_bridge_mm,
-                                 lambda f: report(text, 0.8 + 0.2 * f))
+                                 lambda f: report(text, 0.6 + 0.4 * f))
 
     directions = []
     for k, up in enumerate(ups):
@@ -182,22 +236,9 @@ def printing_measures(part: Part, setup: Setup, ups, should_stop=None,
     reports how far it is."""
     stop = should_stop or (lambda: False)
     report = progress or (lambda fraction: None)
-    points, triangles = part.mesh.points, part.mesh.triangles
-    corners = points[triangles]
-    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    double = np.linalg.norm(cross, axis=1)
-    real = double > 1e-12
-    corners, normals, areas = corners[real], cross[real] / double[real, None], 0.5 * double[real]
-    features = part.feature_of_triangle()[real]
-    smooth_ids = sorted({f for z in setup.zones if z.kind == "smooth" for f in z.features})
-    smooth = np.isin(features, smooth_ids)
-    smooth_area = areas[smooth].sum()
-    lean = np.sin(np.radians(setup.overhang_limit))
-    try:
-        hull = points[ConvexHull(points).vertices]  # only the outside matters for fitting
-    except QhullError:
-        hull = points
-    bridges = _Bridges(part, corners, normals, areas, setup.overhang_limit, bridge) if bridge > 0 else None
+    surface = _Surface(part, setup)
+    bridges = (_Bridges(part, surface.corners, surface.normals, surface.areas, setup.overhang_limit, bridge)
+               if bridge > 0 else None)
 
     out = []
     ups = np.atleast_2d(np.asarray(ups, dtype=float))
@@ -207,27 +248,157 @@ def printing_measures(part: Part, setup: Setup, ups, should_stop=None,
                 raise Stopped()
             report(k / len(ups))
         up = up / np.linalg.norm(up)
-        heights = corners @ up                    # (t, 3)
-        low = heights.min()
-        facing = normals @ up
-        on_bed = (heights.max(axis=1) - low < ON_BED) & (facing < -FACING_DOWN)
-        overhang = (facing < -lean) & ~on_bed
+        heights, low, on_bed, overhang = surface.layout(up)
+        areas = surface.areas
         supports = float(areas[overhang].sum())
         if bridges is not None and supports > 0.0:
             supports = bridges.unbridged(overhang, up, low)
         base = float(areas[on_bed].sum())
         bed_face = None
         if on_bed.any():
-            bed_face = int(np.argmax(np.bincount(features[on_bed], weights=areas[on_bed])))
+            bed_face = int(np.argmax(np.bincount(surface.features[on_bed], weights=areas[on_bed])))
         out.append({
             "supports": supports,
             "height": float(heights.max() - low),
             "base": base,
             "bed_face": bed_face,
-            "fits": plate_spin(hull @ print_rotation(up).T) is not None,
-            "smooth_out": bool(smooth_area > 0 and areas[overhang & smooth].sum() > SMOOTH_SLACK * smooth_area),
+            "fits": surface.fits(up),
+            "smooth_out": surface.smooth_out(overhang),
         })
     report(1.0)
+    return out
+
+
+def stands_on_a_face(part: Part, up) -> bool:
+    """Whether the part stands on a face printed with `up` up, rather than balancing on an
+    edge or a corner (which needs a brim and supports to stay up), as the search tells them
+    apart (see STANDING)."""
+    faces = [-np.asarray(f.normal, dtype=float) for f in part.features if f.kind == "flat" and f.normal is not None]
+    measures = printing_measures(part, Setup(), [*faces, np.asarray(up, dtype=float)], bridge=0.0)
+    standing = min(STANDING[0], STANDING[1] * max(m["base"] for m in measures))
+    return measures[-1]["base"] >= standing and measures[-1]["bed_face"] is not None
+
+
+class _Surface:
+    """A part's surface, ready to check print directions on: its triangles (corners, normals,
+    areas and features), which of them are smooth, and its outside for fitting the printer."""
+
+    def __init__(self, part: Part, setup: Setup):
+        points, triangles = part.mesh.points, part.mesh.triangles
+        corners = points[triangles]
+        cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        double = np.linalg.norm(cross, axis=1)
+        real = double > 1e-12
+        self.corners, self.normals, self.areas = corners[real], cross[real] / double[real, None], 0.5 * double[real]
+        self.features = part.feature_of_triangle()[real]
+        smooth_ids = sorted({f for z in setup.zones if z.kind == "smooth" for f in z.features})
+        self.smooth = np.isin(self.features, smooth_ids)
+        self.smooth_area = self.areas[self.smooth].sum()
+        self.lean = np.sin(np.radians(setup.overhang_limit))
+        try:
+            self.hull = points[ConvexHull(points).vertices]  # only the outside matters for fitting
+        except QhullError:
+            self.hull = points
+
+    def layout(self, up: np.ndarray):
+        """Printing with `up` (a unit vector) up: the heights of the triangles' corners (t, 3),
+        the lowest, and which triangles lie on the bed and which hang over."""
+        heights = self.corners @ up
+        low = heights.min()
+        facing = self.normals @ up
+        on_bed = (heights.max(axis=1) - low < ON_BED) & (facing < -FACING_DOWN)
+        overhang = (facing < -self.lean) & ~on_bed
+        return heights, low, on_bed, overhang
+
+    def smooth_out(self, overhang: np.ndarray) -> bool:
+        """Whether a smooth face hangs over: more than SMOOTH_SLACK of their area."""
+        return bool(self.smooth_area > 0
+                    and self.areas[overhang & self.smooth].sum() > SMOOTH_SLACK * self.smooth_area)
+
+    def fits(self, up: np.ndarray) -> bool:
+        """Whether it fits the printer printed with `up` up, turned on the plate if need be."""
+        return plate_spin(self.hull @ print_rotation(up).T) is not None
+
+    def allowed(self, up) -> bool:
+        """Whether printing with `up` up isn't left out: no smooth face hangs over, and it fits."""
+        up = np.asarray(up, dtype=float)
+        up = up / np.linalg.norm(up)
+        return not self.smooth_out(self.layout(up)[3]) and self.fits(up)
+
+
+def _fine_tuned(ups: np.ndarray, ratios: np.ndarray, strength, allowed, should_stop=None,
+                progress=None) -> tuple[np.ndarray, np.ndarray]:
+    """The strongest few of `ups` (directions that are allowed, holding `ratios` times what they
+    need), at most TUNE_SEEDS and at least APART apart, each moved to the strongest direction
+    near it: to the strongest of eight around it, TUNE_STEPS[0] degrees away, as long as that's
+    stronger and `allowed(up)`, then the same a step finer, and so on. It finds the top of a
+    hill, not a needle between the directions tried: strength changes smoothly as the part
+    tilts. `strength(ups)` gives how many times their loads the cases hold in directions `ups`
+    (k, cases) and the ratios (k,). Returns the directions moved to (m, 3) and how they hold
+    (m, cases); none for one that's stronger than everything around it already."""
+    stop = should_stop or (lambda: False)
+    report = progress or (lambda fraction: None)
+    ups, ratios = np.atleast_2d(np.asarray(ups, dtype=float)).reshape(-1, 3), np.asarray(ratios, dtype=float)
+    apart = np.cos(np.radians(APART))
+    seeds: list[int] = []
+    for i in np.argsort(-ratios, kind="stable"):
+        if not np.isfinite(ratios[i]):
+            continue  # no load: nothing to tune
+        if all(np.dot(ups[i], ups[j]) < apart for j in seeds):
+            seeds.append(int(i))
+        if len(seeds) == TUNE_SEEDS:
+            break
+    current = [ups[i] / np.linalg.norm(ups[i]) for i in seeds]
+    value = [float(ratios[i]) for i in seeds]
+    held = [None] * len(seeds)
+    for s, step in enumerate(TUNE_STEPS):
+        report(s / len(TUNE_STEPS))
+        moving = list(range(len(seeds)))
+        for _move in range(TUNE_MOVES):
+            if stop():
+                raise Stopped()
+            tries, owners = [], []
+            for i in moving:
+                for v in _around(current[i], step):
+                    if allowed(v):
+                        tries.append(v)
+                        owners.append(i)
+            if not tries:
+                break
+            holds, tried = strength(np.array(tries))
+            owners = np.array(owners)
+            moved = []
+            for i in moving:
+                mine = np.nonzero(owners == i)[0]
+                if not len(mine):
+                    continue
+                k = int(mine[np.argmax(tried[mine])])
+                if tried[k] > value[i] * (1.0 + 1e-9):
+                    current[i], value[i], held[i] = tries[k], float(tried[k]), holds[k]
+                    moved.append(i)
+            moving = moved
+            if not moving:
+                break
+    report(1.0)
+    kept = [i for i in range(len(seeds)) if held[i] is not None]
+    if not kept:
+        return np.zeros((0, 3)), np.zeros((0, 0))
+    return np.array([current[i] for i in kept]), np.array([held[i] for i in kept])
+
+
+def _around(up: np.ndarray, degrees: float) -> list[np.ndarray]:
+    """Eight directions `degrees` away from `up` (a unit vector), 45° apart around it."""
+    axis = np.zeros(3)
+    axis[int(np.argmin(np.abs(up)))] = 1.0
+    first = axis - np.dot(axis, up) * up
+    first /= np.linalg.norm(first)
+    second = np.cross(up, first)
+    a = math.radians(degrees)
+    out = []
+    for k in range(8):
+        turn = math.radians(45.0 * k)
+        v = math.cos(a) * up + math.sin(a) * (math.cos(turn) * first + math.sin(turn) * second)
+        out.append(v / np.linalg.norm(v))
     return out
 
 
@@ -416,23 +587,54 @@ def _run(solid, origin, h, x, y, z, dx, dy, dz, limit, until_solid):
     return -1.0
 
 
-def _ranked(directions: list[PrintDirection], part: Part, standing: float) -> list[PrintDirection]:
-    """Up to SHOWN of the best directions not left out: at least APART degrees apart, never
-    two that print the same (a symmetric part's mirror twins), and none that an earlier one
-    beats on every count. Balanced on an edge or a corner (less than `standing` mm² flat on
-    the bed), a direction is only suggested if it holds BALANCED times what the best one
-    standing on a face holds.
+def _easiest(pool: list[PrintDirection], support_slack: float = SUPPORT_SLACK[0]) -> PrintDirection:
+    """The easiest of `pool` to print: the least supports (within `support_slack` mm²), then
+    the lowest (within HEIGHT_SLACK), then the most flat on the bed."""
+    least = min(d.supports for d in pool)
+    pool = [d for d in pool if d.supports <= least + support_slack]
+    lowest = min(d.height for d in pool)
+    pool = [d for d in pool if d.height <= lowest * (1.0 + HEIGHT_SLACK) + 1.0]
+    return max(pool, key=lambda d: (d.base, d.ratio))
 
-    The strongest come first. Those within TIE of the strongest count as just as strong,
-    and among them the best is picked again and again: the least supports (within
-    SUPPORT_SLACK), then the lowest (within HEIGHT_SLACK), then the most flat on the bed."""
+
+def _strongest(pool: list[PrintDirection]) -> PrintDirection | None:
+    """The strongest of `pool`. Of those as strong (within SAME_STRENGTH, like a symmetric
+    part's mirror twins), the easiest to print (see _easiest)."""
+    if not pool:
+        return None
+    best = max(d.ratio for d in pool)
+    return _easiest([d for d in pool if d.ratio >= best * (1.0 - SAME_STRENGTH)])
+
+
+def _picks(directions: list[PrintDirection], standing: float) -> tuple[PrintDirection | None, PrintDirection | None]:
+    """Of the directions not left out: the strongest standing on a face (at least `standing`
+    mm² flat on the bed), and the strongest of all if that's stronger still, else None."""
     allowed = [d for d in directions if not d.ruled_out]
-    on_face = [d.ratio for d in allowed if _stands(d, standing)]
-    if on_face:
-        allowed = [d for d in allowed if _stands(d, standing) or d.ratio > BALANCED * max(on_face)]
+    on_face = _strongest([d for d in allowed if _stands(d, standing)])
+    overall = _strongest(allowed)
+    if on_face is not None and overall is not None and overall.ratio <= on_face.ratio * (1.0 + SAME_STRENGTH):
+        overall = None  # standing on a face is as strong as it gets
+    return on_face, overall
+
+
+def _ranked(directions: list[PrintDirection], part: Part, standing: float) -> list[PrintDirection]:
+    """Up to SHOWN of the best directions not left out. First the strongest standing on a
+    face, and the strongest of all if that's stronger still (see _picks). Balanced on an edge
+    or a corner (less than `standing` mm² flat on the bed), a direction only comes as that,
+    unless nothing stands on a face: it needs a brim and supports to stay up.
+
+    Then others about as strong that print more easily: those within TIE of the strongest
+    count as just as strong, and among them the best is picked again and again: the least
+    supports (within SUPPORT_SLACK), then the lowest (within HEIGHT_SLACK), then the most
+    flat on the bed. Then the rest, strongest first. They're all at least APART degrees
+    apart, never two that print the same (a symmetric part's mirror twins), and none that an
+    earlier one beats on every count."""
+    allowed = [d for d in directions if not d.ruled_out]
     if not allowed:
         return []
-    best = max(d.ratio for d in allowed)
+    picked = [d for d in _picks(directions, standing) if d is not None]
+    pool = [d for d in allowed if _stands(d, standing)] or allowed
+    best = max(d.ratio for d in pool)
     corners = part.mesh.points[part.mesh.triangles]
     area = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1).sum()
     support_slack = max(SUPPORT_SLACK[0], SUPPORT_SLACK[1] * float(area))
@@ -441,25 +643,18 @@ def _ranked(directions: list[PrintDirection], part: Part, standing: float) -> li
     def taken(d: PrintDirection, picked: list[PrintDirection]) -> bool:
         return any(np.dot(d.up, p.up) >= apart or _twins(d, p) for p in picked)
 
-    def best_of(pool: list[PrintDirection]) -> PrintDirection:
-        least = min(d.supports for d in pool)
-        pool = [d for d in pool if d.supports <= least + support_slack]
-        lowest = min(d.height for d in pool)
-        pool = [d for d in pool if d.height <= lowest * (1.0 + HEIGHT_SLACK) + 1.0]
-        return max(pool, key=lambda d: (d.base, d.ratio))
-
     def worth_showing(d: PrintDirection, picked: list[PrintDirection]) -> bool:
         return not taken(d, picked) and not any(_beats(p, d) for p in picked)
 
-    picked: list[PrintDirection] = []
-    pool = [d for d in allowed if d.ratio >= TIE * best]
-    while pool and len(picked) < SHOWN:
-        d = best_of(pool)
-        pool = [p for p in pool if p is not d]
+    rest = [d for d in pool if not taken(d, picked)]
+    ties = [d for d in rest if d.ratio >= TIE * best]
+    while ties and len(picked) < SHOWN:
+        d = _easiest(ties, support_slack)
+        ties = [p for p in ties if p is not d]
         if worth_showing(d, picked):
             picked.append(d)
-            pool = [p for p in pool if not taken(p, picked)]
-    for d in sorted((d for d in allowed if d.ratio < TIE * best), key=lambda d: -d.ratio):
+            ties = [p for p in ties if not taken(p, picked)]
+    for d in sorted((d for d in rest if d.ratio < TIE * best), key=lambda d: -d.ratio):
         if len(picked) == SHOWN:
             break
         if worth_showing(d, picked):

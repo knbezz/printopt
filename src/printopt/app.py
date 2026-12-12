@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -33,15 +34,16 @@ from PySide6.QtWidgets import (
 from .analysis import (
     AnalysisResult, InfillComparison, check, compare_signature, held_points, solve_signature, worst_of,
 )
-from .analysis_panel import AnalysisPanel, AnalysisThread, factor, times
+from .analysis_panel import AnalysisPanel, AnalysisThread, direction_lines, direction_title, factor, times
+from .choice import DirectionChoice
 from .geometry import Part, load_part, part_from_shape
 from .history import SetupHistory
 from .infill import BOTTOM_LAYERS, LAYER_HEIGHT, SOLID, TOP_LAYERS, InfillOption, infill_option
 from .materials import PLA_BASIC
 from .optimize import OptimizationResult, optimize_signature, result_record
 from .optimize_panel import OptimizePanel, OptimizeThread, duration
-from .orientation import DirectionSearch, printing_measures, search_signature
-from .output import ShapeError, infill_areas, part_as_is, write_print_file
+from .orientation import DirectionSearch, PrintDirection, printing_measures, search_signature, stands_on_a_face
+from .output import ShapeError, infill_areas, part_as_is, plate_turn, write_print_file
 from .overlays import evened_colors, feature_colors, held_areas, roles_of, symbols
 from .project import FILE_SUFFIX, Setup, read_project, save_project, saved_optimization, setup_from_project
 from .samples import SAMPLES
@@ -65,6 +67,11 @@ def spot_label(shown) -> str:
     (layers sliding)"."""
     how = SPOT_MODES.get(shown.mode, shown.mode)
     return f"{'Weakest spot' if shown.ok else 'Too weak here'}: {shown.peak_use:.0f}% used ({how})"
+
+
+def short_spot_label(shown) -> str:
+    """The same, short, for a small view: like "36% used"."""
+    return f"{shown.peak_use:.0f}% used" if shown.ok else f"Too weak: {shown.peak_use:.0f}% used"
 
 
 def slicer_notes(option: InfillOption, stl: bool, smooth: bool, spots=(), areas: int = 0) -> list[str]:
@@ -125,8 +132,10 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.result: AnalysisResult | None = None
         self.analyses: dict[str, AnalysisResult] = {}  # recent analyses by signature, oldest first
+        self._plate_turns: dict[tuple, np.ndarray] = {}  # the view's axes on the plate, by print direction
         self.optimization: OptimizationResult | None = None
         self.directions: DirectionSearch | None = None  # the latest suggested print directions
+        self._choosing: DirectionSearch | None = None  # its two strongest, to pick from side by side (see _show_choice)
         self.comparison: InfillComparison | None = None  # the latest walls and infill compared
         self._compared_checks: tuple | None = None  # (comparison, what the checks depend on, rows): see _infill_rows
         self._thread: AnalysisThread | None = None
@@ -136,13 +145,17 @@ class MainWindow(QMainWindow):
         self._last_dir = samples if samples.is_dir() else Path.home()
 
         self.view = PartView(self)
+        self.choice = DirectionChoice()  # in the view's place while picking a print direction
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.view)
+        self.view_stack.addWidget(self.choice)
         self.setup_panel = SetupPanel()
         self.analysis_panel = AnalysisPanel()
         self.optimize_panel = OptimizePanel()
         splitter = QSplitter()
         side = self._build_side()
         splitter.addWidget(side)
-        splitter.addWidget(self.view)
+        splitter.addWidget(self.view_stack)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([side.minimumSizeHint().width(), 1040])
         self.setCentralWidget(splitter)
@@ -169,6 +182,8 @@ class MainWindow(QMainWindow):
         self.optimize_panel.ghostToggled.connect(lambda _on: self._update_overlays())
         self.optimize_panel.exportRequested.connect(self.export_shape)
         self.view.designHovered.connect(self._show_design_value)
+        self.choice.picked.connect(self._direction_picked)
+        self.choice.kept.connect(self._keep_direction)
         self.statusBar().showMessage("Open a STEP file to start: File → Open (Ctrl+O), or drop one on the window.")
         self.setAcceptDrops(True)
         QApplication.instance().installEventFilter(self)  # Ctrl+Z in number boxes: see eventFilter
@@ -353,9 +368,11 @@ class MainWindow(QMainWindow):
         self.stop_analysis(wait=True)
         self.stop_optimize(wait=True)
         self.result = self.optimization = self.directions = self.comparison = self._compared_checks = None
+        self._choosing = None
         self.analyses = {}
         self.part, self.setup, self.project_path = part, setup, project_path
-        self.view.set_up_axis(setup.up_axis)
+        self._plate_turns = {}
+        self.view.set_axes(self._view_axes(), animate=False)
         self.view.show_part(part)
         self.setup_panel.set_project(part, setup)
         self.analysis_panel.set_project(part, setup)
@@ -455,7 +472,6 @@ class MainWindow(QMainWindow):
 
     def _on_setup_changed(self):
         self._edited()
-        self.view.set_up_axis(self.setup.up_axis)
         self.analysis_panel.refresh()  # "as modeled" follows the model's up direction
         self.optimize_panel.refresh()
         self._set_dirty(True)
@@ -471,8 +487,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ undo and redo
 
     def _edited(self) -> None:
-        """Keep the setup from before an edit, for undo (see history.py)."""
+        """Keep the setup from before an edit, for undo (see history.py). An edit picks for
+        you, so the side-by-side choice of print directions goes."""
         self.history.record(self.setup)
+        self._choosing = None
         self._update_edit_actions()
 
     def undo(self):
@@ -486,11 +504,11 @@ class MainWindow(QMainWindow):
         results that were made for it (see _refresh_results)."""
         if step is not None and self.part is not None:
             setup, paths, label = step
+            self._choosing = None
             for f in fields(Setup):  # in place: the panels share this setup
                 setattr(self.setup, f.name, getattr(setup, f.name))
             cases = {path[1] for path in paths if len(path) > 1 and path[0] == "cases"}
             self.setup_panel.refresh(next(iter(cases)) if len(cases) == 1 else None)  # the case it changed
-            self.view.set_up_axis(self.setup.up_axis)
             self.analysis_panel.refresh()
             self.optimize_panel.refresh()
             self._set_dirty(True)
@@ -529,10 +547,27 @@ class MainWindow(QMainWindow):
     def _optimize_showing(self) -> bool:
         return self.tabs.currentWidget() is self.optimize_tab
 
+    def _view_axes(self):
+        """Which way is up in the 3D view (see PartView.set_axes). On the Print and Optimize
+        tabs, where the plate shows, the printer's: the part sits on the plate as it'll print,
+        turned as in the 3MF. Elsewhere the model's own up axis, which loads like "down" go by."""
+        if self.part is None or not (self._analysis_showing() or self._optimize_showing()):
+            return self.setup.up_axis
+        return self._plate_axes(self.setup.print_up_vector())
+
+    def _plate_axes(self, up) -> np.ndarray:
+        """The view's axes with the part on the plate printed with `up` up (see _view_axes)."""
+        key = tuple(np.round(np.asarray(up, dtype=float) / np.linalg.norm(up), 9))
+        if key not in self._plate_turns:  # (finding the turn to fit the plate takes a moment)
+            self._plate_turns[key] = plate_turn(self.part.mesh.points, np.asarray(key)).T
+        return self._plate_turns[key]
+
     def _update_overlays(self):
         """Draw what the current tab is about: the setup, the analysis results or the optimizer's shape."""
         if self.part is None:
             return
+        self._show_choice()
+        self.view.set_axes(self._view_axes())
         case = self.setup_panel.case_index
         layers = self._analysis_showing() and self.analysis_panel.layer_lines  # only where the print direction is set
         self.view.set_layer_lines(self.setup.print_up_vector() if layers else None)
@@ -557,17 +592,81 @@ class MainWindow(QMainWindow):
             self.view.set_feature_colors(feature_colors(self.part, self.setup, case, BASE))
             self.view.set_symbols(symbols(self.part, self.setup, case))
             return
-        points = self.view.results_points()
-        held = held_points(self.part, self.setup, points, self.view.results_point_features())
+        self._draw_results(self.view, self.result, shown)
+        self._dark_arrows(shown_case)
+
+    def _draw_results(self, view: PartView, result: AnalysisResult, shown, short: bool = False) -> None:
+        """Color the part in `view` by how much of its strength `shown` (a CaseCheck of
+        `result`) uses, and mark the weakest spot (`short`: with a short label)."""
+        points = view.results_points()
+        held = held_points(self.part, self.setup, points, view.results_point_features())
         # Values everywhere, held areas too: those get an exact gray cover (held_areas), which
         # looks cleaner than coloring the map's triangles gray.
-        values = self.result.values_at(shown.use, points, np.zeros(len(points), dtype=bool))
+        values = result.values_at(shown.use, points, np.zeros(len(points), dtype=bool))
         spot, label = None, ""
         if shown.weakest is not None:
             spot = points[np.argmin(np.linalg.norm(points - shown.weakest, axis=1))]  # on the surface
-            label = spot_label(shown)
-        self.view.show_results(values, spot, label, held_areas(self.part, self.setup), held)
-        self._dark_arrows(shown_case)
+            label = short_spot_label(shown) if short else spot_label(shown)
+        view.show_results(values, spot, label, held_areas(self.part, self.setup), held)
+
+    # ------------------------------------------------------------ picking a print direction side by side
+
+    def _choice_due(self) -> bool:
+        """Whether the side-by-side choice shows: the latest suggestions' two strongest are
+        waiting to be picked from, and the Print tab is showing."""
+        search = self._choosing
+        return (search is not None and search is self.directions and self._analysis_showing()
+                and search.signature == search_signature(self.setup) and search.choice is not None)
+
+    def _show_choice(self) -> None:
+        """Show the side-by-side choice in the 3D view's place while it's due (see
+        _choice_due), each on the plate as it'll print and colored by strength used like the
+        Print tab, printed solid as the search assumes; else the 3D view."""
+        if not self._choice_due():
+            self.view_stack.setCurrentWidget(self.view)
+            return
+        search = self._choosing
+        pair = search.choice
+        new = self.choice.search is not search
+        if new:
+            titles = [direction_title(d, search) for d in pair]
+            details = ["\n".join(direction_lines(d, search, self.part, self.setup.up_axis)) for d in pair]
+            self.choice.set_choice(self.part, search, list(pair), titles, details,
+                                   [self._plate_axes(d.up) for d in pair])
+            solid = replace(self.setup, detail="fine", infill=SOLID)
+            result = self.analyses.get(solve_signature(solid))  # the one the search used
+            for view, d in zip(self.choice.views, pair):
+                view.set_bed(d.up)
+                if result is None:
+                    view.hide_results()
+                    continue
+                trial = replace(solid, print_up=tuple(float(v) for v in d.up))
+                self._draw_results(view, result, worst_of(check(result, self.part, trial)), short=True)
+        layers = self.analysis_panel.layer_lines
+        for view, d in zip(self.choice.views, pair):
+            view.set_layer_lines(d.up if layers else None)
+        self.view_stack.setCurrentWidget(self.choice)
+        if new:
+            self.choice.home()  # now that the views have their size
+
+    def _direction_picked(self, d: PrintDirection) -> None:
+        """A pick in the side-by-side choice: print that way (a step to undo). The 3D view
+        goes on from where the picked side was looking."""
+        picked = self.choice.view_for(d)
+        if self._choosing is None or picked is None:
+            return
+        self._choosing = None
+        self.view_stack.setCurrentWidget(self.view)
+        self.view.set_axes(picked.axes, animate=False)
+        self.view.look_like(picked.camera())
+        if not self.analysis_panel.use_direction(d.up):
+            self._update_overlays()  # printing that way already: only back to the one view
+
+    def _keep_direction(self) -> None:
+        """Neither: the print direction stays as it is."""
+        self._choosing = None
+        self._update_overlays()
+        self.statusBar().showMessage("Kept the print direction as it was.", 4000)
 
     def _dark_arrows(self, case: int | None) -> None:
         """The loads of a case over a color map: dark, so they don't read as the red of "too weak"."""
@@ -613,7 +712,8 @@ class MainWindow(QMainWindow):
         self._start_thread(draft=self._draft_for(self.setup))
 
     def find_directions(self):
-        """Suggest print directions (in the background). Always at Fine detail, since Draft
+        """Suggest print directions (in the background), and print the best way once they're
+        found (_directions_found; undo turns it back). Always at Fine detail, since Draft
         can miss the stress peaks at small fillets and sharp corners: it analyzes at Fine
         first unless the results are current at Fine already. Then the Detail setting shows
         Fine too, so the results match the suggestions (see _switch_to_fine). It's for a
@@ -711,8 +811,17 @@ class MainWindow(QMainWindow):
         self._switch_to_fine(thread.setup)
         self.directions = search
         self.analysis_panel.set_status("")
-        self._refresh_results()
-        if search.signature != search_signature(self.setup):
+        current = search.signature == search_signature(self.setup)
+        if current and search.choice is not None:
+            # The strongest of all balances on an edge: it's up to you, side by side (see _show_choice).
+            self._choosing = search
+            self._refresh_results()
+        # Otherwise the best one is picked, as a click on it would: a step to undo, and the
+        # results, the list and the view follow (see _on_analysis_changed). Not if it's out of
+        # date already.
+        elif not (current and search.suggestions and self.analysis_panel.use_direction(search.suggestions[0].up)):
+            self._refresh_results()
+        if not current:
             self.analysis_panel.set_status("The setup changed while it ran.")
 
     def _infill_compared(self, comparison: InfillComparison):
@@ -909,6 +1018,9 @@ class MainWindow(QMainWindow):
         spots (each one's infill) and your own infill areas (see slicer_notes)."""
         stl = path.suffix.lower() == ".stl"
         smooth = bool(self.setup.smooth_faces(self.part))
+        if not stands_on_a_face(self.part, self.setup.print_up_vector()):
+            warnings = [*warnings, "It balances on an edge or a corner printed this way: turn on supports and a "
+                                   "brim in Bambu Studio, or it can fall over."]
         if smooth and not stl and printing_measures(self.part, self.setup, self.setup.print_up_vector(),
                                                     bridge=0.0)[0]["smooth_out"]:
             warnings = [*warnings, "A smooth face overhangs printed this way, and the file blocks supports under "
@@ -1052,17 +1164,21 @@ class MainWindow(QMainWindow):
         self.stop_analysis(wait=True)
         self.stop_optimize(wait=True)
         self.view.close()
+        self.choice.close_views()
         super().closeEvent(event)
 
     def save_screenshot(self, path: str | Path):
-        """Save the whole window, 3D view included, as an image (used for testing)."""
-        self.view.plotter.render()
-        image = np.ascontiguousarray(self.view.plotter.screenshot(return_img=True)[..., :3])
-        height, width = image.shape[:2]
-        qimage = QImage(image.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
+        """Save the whole window, 3D views included, as an image (used for testing)."""
         pixmap = self.grab()
         painter = QPainter(pixmap)
-        painter.drawImage(QRect(self.view.plotter.mapTo(self, QPoint(0, 0)), self.view.plotter.size()), qimage)
+        for view in (self.view, *self.choice.views):
+            if not view.isVisible():
+                continue
+            view.plotter.render()
+            image = np.ascontiguousarray(view.plotter.screenshot(return_img=True)[..., :3])
+            height, width = image.shape[:2]
+            qimage = QImage(image.data, width, height, 3 * width, QImage.Format.Format_RGB888).copy()
+            painter.drawImage(QRect(view.plotter.mapTo(self, QPoint(0, 0)), view.plotter.size()), qimage)
         painter.end()
         pixmap.save(str(path))
 

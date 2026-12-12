@@ -76,6 +76,26 @@ def failure_indexes(stress: np.ndarray, ups, material: Material) -> np.ndarray:
     return np.maximum((von_mises / material.strength_along)[:, None], np.hypot(apart, sliding))
 
 
+def index_bounds(stress: np.ndarray, material: Material) -> tuple[np.ndarray, np.ndarray]:
+    """For stresses (n, 6): what the failure index (failure_index) can't go under, whatever
+    the print direction, and what it can't go over. Along the layers it's the same every way,
+    so it can't go under that. Across them, no surface is pulled harder than the largest
+    principal stress, nor sheared harder than half the spread of the principal stresses, so
+    it can't go over the two of those together."""
+    s = np.atleast_2d(np.asarray(stress, dtype=float))
+    sxx, syy, szz, syz, sxz, sxy = s.T
+    von_mises = np.sqrt(0.5 * ((sxx - syy) ** 2 + (syy - szz) ** 2 + (szz - sxx) ** 2)
+                        + 3.0 * (syz ** 2 + sxz ** 2 + sxy ** 2))
+    tensor = np.stack([np.stack([sxx, sxy, sxz], axis=1),
+                       np.stack([sxy, syy, syz], axis=1),
+                       np.stack([sxz, syz, szz], axis=1)], axis=1)
+    principal = np.linalg.eigvalsh(tensor)  # smallest first
+    pulled = np.maximum(principal[:, 2], 0.0) / material.strength_apart
+    sheared = 0.5 * (principal[:, 2] - principal[:, 0]) / material.strength_sliding
+    along = von_mises / material.strength_along
+    return along, np.maximum(along, np.hypot(pulled, sheared))
+
+
 # For the optimizer: both checks are the square root of a quadratic form in the six stresses,
 # index = sqrt(s' Q s), which makes their slopes simple: Q s / index.
 _VON_MISES = np.zeros((6, 6))
