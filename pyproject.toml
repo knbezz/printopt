@@ -3,7 +3,7 @@ name = "printopt"
 version = "0.1.0"
 description = "Make 3D printed parts stronger: the best print direction and infill, knowing about layer lines."
 readme = "README.md"
-license = "GPL-3.0-or-later"
+license = "PolyForm-Noncommercial-1.0.0"
 requires-python = ">=3.12"
 dependencies = [
     "PySide6",       # window, buttons, panels (Qt)

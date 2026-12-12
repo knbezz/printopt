@@ -366,7 +366,7 @@ The slow part is the analysis: a big equation solve for every load case.
 - **Multigrid solver:** a low-res solve speeds up the full-res one.
 - **Warm start:** a solve starts from a close answer when there is one (comparing walls and infill).
 - **Draft vs Fine:** Draft for a quick look; Find best direction always analyzes at Fine.
-- **Hardware:** CPU first so it runs on any PC; GPU later if needed. This PC has an NVIDIA RTX 2070 Super (8 GB), so CuPy or PyTorch with CUDA will work.
+- **Hardware:** CPU first so it runs on any PC; GPU later if needed. CuPy or PyTorch with CUDA would do it.
 
 ## Tech stack (decided)
 A Python desktop app:
@@ -377,7 +377,7 @@ A Python desktop app:
 - **Solver:** NumPy/SciPy, sped up with Numba. GPU later with CuPy or PyTorch.
 - **3MF:** written directly (a zip file with XML), not lib3mf, since Bambu Studio's extras go in the same zip as their own files. **Mesh booleans:** manifold3d, for closed meshes and trimming spots and infill areas with the part.
 - **Environment:** uv, pinned to a Python version all the libraries support (3.14 may be too new for some). The environment lives outside OneDrive.
-- **License:** GPL-3.0-or-later (chosen when gmsh, which is GPL, was planned; it was never used and is gone since 19).
+- **License:** PolyForm Noncommercial 1.0.0 (decided 2026-12-12): free for everyone, not for commercial use. It was GPL-3.0-or-later while gmsh (GPL) was planned; gmsh was never used and is gone since 19, and the other libraries (PySide6 is LGPL, the rest MIT, BSD or Apache) allow it.
 - Not for v1: running fully in the browser, or writing it in C++.
 
 ## Calibration idea

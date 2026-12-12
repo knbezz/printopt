@@ -129,4 +129,6 @@ Spots picked on the Print tab are saved with the walls and infill, and infill ar
 | `src/printopt/samples.py` | Sample parts, also written to `samples/` |
 | `tests/` | Automated tests |
 
-License: GPL-3.0-or-later.
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free to use, change and share for any noncommercial purpose: personal use, hobby projects, study, research, schools, charities and other noncommercial organizations. Commercial use isn't allowed without the author's permission. Because of that limit it's *source-available* rather than open source in the strict (OSI) sense.
